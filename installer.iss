@@ -34,8 +34,8 @@ Type: filesandordirs; Name: "{app}\_internal"
 Source: "dist\DictationStation\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 
 [Icons]
-Name: "{autoprograms}\DictationStation"; Filename: "{app}\DictationStation.exe"
-Name: "{autodesktop}\DictationStation"; Filename: "{app}\DictationStation.exe"
+Name: "{autoprograms}\DictationStation"; Filename: "{app}\DictationStation.exe"; AppUserModelID: "MrMikojo.DictationStation"
+Name: "{autodesktop}\DictationStation"; Filename: "{app}\DictationStation.exe"; AppUserModelID: "MrMikojo.DictationStation"
 
 [Run]
 Filename: "{app}\DictationStation.exe"; Flags: nowait skipifsilent

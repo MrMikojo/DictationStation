@@ -26,9 +26,9 @@ STEPS = (
     ("Your quiet voice", "Read this softly, like someone is asleep next door.",
      "The house is quiet and the rain has finally stopped. I am writing a short note before bed, "
      "because tomorrow will be a very busy day at the office."),
-    ("Text, commands and thinking out loud", "Read all of it, commands too. Watch what comes out.",
-     "Let's meet on Tuesday. Cut that. Let's meet on Friday after lunch. Hmm, let me think, what else. "
-     "Please bring your laptop add a comma here a charger and some snacks."),
+    ("Text, commands and thinking out loud", "Read all of it out loud. The parts in [brackets] are commands or thoughts, so they shouldn't be typed.",
+     "Let's meet on Tuesday. [Cut that.] Let's meet on Friday after lunch. [Hmm, let me think, what else.] "
+     "Please bring your laptop [add a comma here] a charger and some snacks."),
     ("Your own words", "Type names or words it should spell right, then read the text.", ""),
 )
 FILLERS = {"um", "uh", "er", "hm", "hmm"}

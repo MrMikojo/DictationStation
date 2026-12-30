@@ -18,6 +18,7 @@ from ctypes import wintypes
 from tkinter import ttk
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
+APP_ID = "MrMikojo.DictationStation"     # the same as in installer.iss
 if sys.stdout is None or sys.stderr is None:        # started with pythonw: no console
     _dir = os.path.join(os.path.expanduser("~"), ".dictationstation")
     os.makedirs(_dir, exist_ok=True)
@@ -359,15 +360,15 @@ def button(parent, text, command, color="#3a3836"):
 
 class VoiceLine(tk.Canvas):
     """Two woven waves, flat when quiet. Together they make a lips shape: full in the middle, closed at the corners."""
-    H = 56
     WAVES = 5                               # waves across the whole line
 
-    def __init__(self, parent, width):
-        super().__init__(parent, width=width, height=self.H, bg=BG, highlightthickness=0)
+    def __init__(self, parent, width, height=56):
+        super().__init__(parent, width=width, height=height, bg=BG, highlightthickness=0)
+        self.H = height
         self.x = np.linspace(-1, 1, 161)
         lips = np.clip(1 - (self.x / 0.8) ** 2, 0, None) ** 1.5
-        self.upper = 21 * lips * (1 - 0.35 * np.exp(-(self.x / 0.1) ** 2))      # with the dip of an upper lip
-        self.lower = 23 * lips
+        self.upper = 0.375 * height * lips * (1 - 0.35 * np.exp(-(self.x / 0.1) ** 2))      # with the dip of an upper lip
+        self.lower = 0.41 * height * lips
         self.xs = (self.x + 1) / 2 * width
         # (line, colour while speaking, how far it is shifted); the front wave is drawn last
         self.lines = [(self.create_line(0, 0, 1, 0, width=2, smooth=True), color, shift)
@@ -391,7 +392,7 @@ class VoiceLine(tk.Canvas):
 
 class Overlay(tk.Toplevel):
     """Floating draft. It never takes focus, so the cursor stays in the user's app."""
-    W, H = 640, 170
+    W, H = 640, 198                         # room for four whole lines of text
 
     def __init__(self, master):
         super().__init__(master, bg=BG)
@@ -408,8 +409,11 @@ class Overlay(tk.Toplevel):
         self.body = tk.Text(self, bg=BG, fg=TEXT, relief=tk.FLAT, wrap=tk.WORD, font=("Segoe UI", 12),
                             highlightthickness=0, padx=16, pady=2, state=tk.DISABLED, takefocus=0)
         self.body.tag_configure("pending", foreground=DIM)
-        self.body.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
-        self.scope = VoiceLine(self, self.W - 32)
+        self.scope = VoiceLine(self, self.W - 32)               # before there is text
+        self.bar = VoiceLine(self, self.W - 32, 22)             # below the text
+        self.wave = None                                        # the one in use while listening
+        self.bar.pack(side=tk.BOTTOM, pady=(2, 8))
+        self.body.pack(fill=tk.BOTH, expand=True)
         self.hide()
         self.update_idletasks()
         hwnd = user32.GetAncestor(self.winfo_id(), 2)
@@ -423,9 +427,13 @@ class Overlay(tk.Toplevel):
     def hide(self):
         self.geometry(f"{self.W}x{self.H}+-9000+-9000")     # moving it avoids focus changes
 
-    def show_scope(self, on=True):
+    def listen(self, on=True):
+        """Show the big wave until there is text, then the slim one below it."""
+        self.wave = self.scope if on else None
+        self.scope.reset()
+        self.bar.reset()
+        self.bar.itemconfig("all", state=tk.HIDDEN)
         if on:
-            self.scope.reset()
             self.scope.place(x=16, y=(self.H + 20 - self.scope.H) // 2)
         else:
             self.scope.place_forget()
@@ -435,8 +443,11 @@ class Overlay(tk.Toplevel):
         self.dot.config(fg=color)
 
     def set_text(self, text, pending=""):
-        if text or pending:
-            self.show_scope(False)
+        if self.wave is self.scope and (text or pending):
+            self.scope.place_forget()
+            self.bar.swing = self.scope.swing
+            self.bar.itemconfig("all", state=tk.NORMAL)
+            self.wave = self.bar
         self.body.config(state=tk.NORMAL)
         self.body.delete("1.0", tk.END)
         self.body.insert(tk.END, text)
@@ -1115,12 +1126,12 @@ class DictationStation(tk.Tk):
             return
         self.session, self.phase = session, "recording"
         self.overlay.set_status("Listening")
-        self.overlay.show_scope()
+        self.overlay.listen()
         self._animate(session, sound)
 
     def _animate(self, session, sound):
-        if self.session is session and self.phase == "recording" and self.overlay.scope.winfo_manager():
-            self.overlay.scope.draw(max(list(sound)), self.settings["min_level"])
+        if self.session is session and self.phase == "recording" and self.overlay.wave:
+            self.overlay.wave.draw(max(list(sound)), self.settings["min_level"])
             self.after(33, lambda: self._animate(session, sound))
 
     def _stop_mic(self):
@@ -1131,7 +1142,7 @@ class DictationStation(tk.Tk):
     def finish(self):
         self.phase = "finishing"
         self._stop_mic()
-        self.overlay.show_scope(False)
+        self.overlay.listen(False)
         self.overlay.set_status("Finishing\u2026", DIM)
         threading.Thread(target=self._deliver, args=(self.session,), daemon=True).start()
 
@@ -1173,7 +1184,7 @@ class DictationStation(tk.Tk):
         self.overlay.hide()
 
     def message(self, text):
-        self.overlay.show_scope(False)
+        self.overlay.listen(False)
         self.overlay.set_status(text, RED)
         self.overlay.show()
         self.hide_job = self.after(3500, self.overlay.hide)
@@ -1205,6 +1216,8 @@ def self_test():
 def main():
     if "--self-test" in sys.argv:
         self_test()
+    # Its own taskbar identity; otherwise Windows shows the Python icon when it runs from source
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
     ctypes.windll.shcore.SetProcessDpiAwareness(1)
     mutex = kernel32.CreateMutexW(None, False, "DictationStation")
     already_running = ctypes.get_last_error() == 183
