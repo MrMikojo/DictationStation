@@ -27,30 +27,29 @@ CREDENTIAL = "DictationStation/"         # + provider id
 class Provider:
     id: str
     name: str
-    does: str
+    label: str                  # shown in the dropdown
     base: str                   # an OpenAI-compatible API
     key_page: str
     env: str
-    check_path: str             # a page that only answers to a valid key
-    speech: str | None          # "whisper" (transcription API), "chat" (audio in a chat message) or None
-    speech_model: str | None
+    speech: str                 # "whisper", "gpt" (both: transcription API) or "chat" (audio in a message)
+    speech_model: str
     edit_models: tuple          # best first
     extra: dict = field(default_factory=dict)       # extra settings for edits
 
 
-# Tried in this order. To add another OpenAI-compatible provider, add an entry here.
+# Tried in this order. Each one can do both speech and edits, so any single key is enough.
 PROVIDERS = (
-    Provider("groq", "Groq", "Speech and edits. Fastest.", "https://api.groq.com/openai/v1",
-             "https://console.groq.com/keys", "GROQ_API_KEY", "/models", "whisper",
+    Provider("groq", "Groq", "Groq (free plan, fastest)", "https://api.groq.com/openai/v1",
+             "https://console.groq.com/keys", "GROQ_API_KEY", "whisper",
              "whisper-large-v3-turbo", ("openai/gpt-oss-120b", "openai/gpt-oss-20b"),
              {"reasoning_effort": "low"}),
-    Provider("google", "Gemini", "Speech and edits.",
+    Provider("openai", "OpenAI", "OpenAI (paid)", "https://api.openai.com/v1",
+             "https://platform.openai.com/api-keys", "OPENAI_API_KEY", "gpt",
+             "gpt-transcribe", ("gpt-5.4-mini",), {"reasoning_effort": "none"}),
+    Provider("google", "Gemini", "Gemini (free plan)",
              "https://generativelanguage.googleapis.com/v1beta/openai",
-             "https://aistudio.google.com/apikey", "GEMINI_API_KEY", "/models", "chat",
+             "https://aistudio.google.com/apikey", "GEMINI_API_KEY", "chat",
              "gemini-3.5-flash-lite", ("gemini-3.5-flash-lite",)),
-    Provider("openrouter", "OpenRouter", "Edits only. Needs Groq or Gemini for speech.",
-             "https://openrouter.ai/api/v1", "https://openrouter.ai/settings/keys",
-             "OPENROUTER_API_KEY", "/key", None, None, ("google/gemini-3.5-flash-lite",)),
 )
 
 EDIT_PROMPT = """You are the text engine of a dictation tool. You get the raw speech of one dictation inside <speech> tags, one line per pause. It mixes words to be written with spoken editing commands. Work out the text the speaker wants on the page and output only that text.
@@ -187,7 +186,7 @@ class Client:
 
     def check(self):
         """Raise DictationError if the key doesn't work."""
-        self._request("GET", self.provider.check_path, 10)
+        self._request("GET", "/models", 10)
 
     def _chat(self, body: dict, timeout: float) -> str:
         res = self._request("POST", "/chat/completions", timeout, json=body)
@@ -200,24 +199,35 @@ class Client:
             raise DictationError(f"{self.provider.name} sent back an incomplete answer.")
         return "" if text == "[EMPTY]" else text
 
-    def transcribe(self, audio: np.ndarray, context: str = "") -> str:
+    def transcribe(self, audio: np.ndarray, context: str = "", words=()) -> str:
         wav, model = to_wav(audio), self.provider.speech_model
+        names = f"Names and terms: {', '.join(words)}." if words else ""
         if self.provider.speech == "chat":
             return clean_segment(self._chat({"model": model, "messages": [{"role": "user", "content": [
-                {"type": "text", "text": TRANSCRIBE_PROMPT},
+                {"type": "text", "text": f"{TRANSCRIBE_PROMPT} {names}".strip()},
                 {"type": "input_audio", "input_audio": {
                     "data": base64.b64encode(wav).decode(), "format": "wav"}}]}]}, 20))
         # The tail of what was said so far helps with names and sentences split by a pause.
-        res = self._request("POST", "/audio/transcriptions", 20, data={
-            "model": model, "temperature": "0", "language": "en",
-            "prompt": f"{STT_HINT} {context[-300:]}".strip()},
-            files={"file": ("speech.wav", wav, "audio/wav")})
+        hint = " ".join(re.sub(r"[<>]", "", f"{names} {STT_HINT} {context[-300:]}").split())
+        data = {"model": model, "prompt": hint}
+        if self.provider.speech == "gpt":
+            data["languages[]"] = "en"
+            if words:
+                data["keywords[]"] = list(words)
+        else:
+            data |= {"language": "en", "temperature": "0"}
+        res = self._request("POST", "/audio/transcriptions", 20, data=data,
+                            files={"file": ("speech.wav", wav, "audio/wav")})
         return clean_segment(res.get("text") or "")
 
-    def edit(self, raw: str, model: str) -> str:
+    def edit(self, raw: str, model: str, words=()) -> str:
+        prompt = EDIT_PROMPT
+        if words:
+            prompt += ("\n\nThe speaker's own names and terms. Where the speech clearly means one of these, "
+                       "even misheard, spell it exactly like this: " + ", ".join(words))
         return self._chat({
             "model": model, "temperature": 0, "max_completion_tokens": 1024 + len(raw),
-            "messages": [{"role": "system", "content": EDIT_PROMPT},
+            "messages": [{"role": "system", "content": prompt},
                          {"role": "user", "content": f"<speech>\n{raw}\n</speech>"}],
             **self.provider.extra}, 12)
 
@@ -226,17 +236,14 @@ class Pool:
     """All connected providers. If one fails, the next takes over."""
     REST_S = 60                 # leave a failing model alone for this long
 
-    def __init__(self, clients=()):
+    def __init__(self, clients=(), words=()):
+        self.words = tuple(words)       # names and terms to spell right
         self.clients = {c.provider.id: c for c in clients}
         self._resting: dict = {}
 
     def _in_order(self):
         clients = dict(self.clients)
         return [clients[p.id] for p in PROVIDERS if p.id in clients]
-
-    @property
-    def has_speech(self) -> bool:
-        return any(c.provider.speech for c in self._in_order())
 
     def _first(self, jobs):
         """Run jobs of (name, function) until one works. Ones that failed lately go last."""
@@ -250,8 +257,8 @@ class Pool:
         raise error
 
     def transcribe(self, audio: np.ndarray, context: str = "") -> str:
-        return self._first([((c, "speech"), lambda c=c: c.transcribe(audio, context))
-                            for c in self._in_order() if c.provider.speech])
+        return self._first([((c, "speech"), lambda c=c: c.transcribe(audio, context, self.words))
+                            for c in self._in_order()])
 
     def edit(self, raw: str, live: bool = False) -> str:
         """Turn raw speech into the finished text, with spoken commands applied.
@@ -262,5 +269,5 @@ class Pool:
         jobs = []
         for c in self._in_order():
             models = c.provider.edit_models
-            jobs += [((c, m), lambda c=c, m=m: c.edit(raw, m)) for m in (reversed(models) if live else models)]
+            jobs += [((c, m), lambda c=c, m=m: c.edit(raw, m, self.words)) for m in (reversed(models) if live else models)]
         return self._first(jobs)

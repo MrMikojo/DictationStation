@@ -13,6 +13,7 @@ import time
 import tkinter as tk
 import webbrowser
 from ctypes import wintypes
+from tkinter import ttk
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if sys.stdout is None or sys.stderr is None:        # started with pythonw: no console
@@ -25,6 +26,7 @@ import sounddevice as sd
 import win32clipboard
 import win32con
 
+import voice
 from providers import (PROVIDERS, SAMPLE_RATE, Client, DictationError, Pool, clean_segment, delete_key,
                        load_key, opencode_key, save_key, saved_key)
 
@@ -32,8 +34,6 @@ BLOCK = SAMPLE_RATE * 30 // 1000        # 30 ms of audio
 SEGMENT_PAUSE_S = 0.6                   # a pause this long sends what was said so far
 MAX_SEGMENT_S = 25
 MIN_SPEECH_S = 0.15
-MIN_LEVEL = 0.012                       # quietest volume that counts as speech; lower it for a quiet mic
-NOISE_RATIO = 3.0                       # speech must be this many times louder than the room
 LOCAL_WHISPER = "base.en"               # offline backup, if openai-whisper is installed
 LIVE_EDIT_GAP_S = 3.0                   # at most one live clean-up per this long (rate limits)
 
@@ -192,11 +192,15 @@ def transcribe_offline(audio: np.ndarray) -> str:
     return clean_segment(_local_model.transcribe(audio, language="en", fp16=False)["text"])
 
 
+def volume(block: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(block ** 2)))
+
+
 class Session:
     """One dictation. feed() takes audio; finish() returns (text, cleaned_up)."""
 
-    def __init__(self, pool, on_text=lambda text, pending: None):
-        self.pool, self.on_text = pool, on_text
+    def __init__(self, pool, settings, on_text=lambda text, pending: None):
+        self.pool, self.settings, self.on_text = pool, settings, on_text
         self.cancelled = False
         self.lines: list[str] = []
         self.edited, self.edited_lines = "", 0
@@ -239,8 +243,8 @@ class Session:
         block_s = BLOCK / SAMPLE_RATE
         noise, buf, speech_s, quiet_s = 0.004, [], 0.0, 0.0
         while (block := self._block_q.get()) is not None:
-            level = float(np.sqrt(np.mean(block ** 2)))
-            loud = level > max(MIN_LEVEL, noise * NOISE_RATIO)
+            level = volume(block)
+            loud = level > max(self.settings["min_level"], noise * self.settings["noise_ratio"])
             if not loud:
                 noise = 0.95 * noise + 0.05 * level
             buf.append(block)
@@ -305,7 +309,8 @@ class Session:
 
 # ------------------------------------------------------------------ windows
 BG, TEXT, DIM, ACCENT, RED = "#1f1e1d", "#f2efe9", "#9b968e", "#d97757", "#e07070"
-GREEN, AMBER, GREY = "#3f8f5f", "#b07d2b", "#5a5651"
+GREEN, AMBER, GREY = "#4fa873", "#b07d2b", "#5a5651"
+FIELD = "#2f2d2b"
 
 
 def button(parent, text, command, color="#3a3836"):
@@ -361,63 +366,103 @@ class Overlay(tk.Toplevel):
         self.body.see(tk.END)
 
 
+def dark_dropdown(root):
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure("TCombobox", fieldbackground=FIELD, background=FIELD, foreground=TEXT, arrowcolor=TEXT,
+                    bordercolor=FIELD, lightcolor=FIELD, darkcolor=FIELD, padding=6)
+    style.map("TCombobox", fieldbackground=[("readonly", FIELD)], foreground=[("readonly", TEXT)],
+              selectbackground=[("readonly", FIELD)], selectforeground=[("readonly", TEXT)])
+    for option, value in (("background", FIELD), ("foreground", TEXT), ("selectBackground", ACCENT)):
+        root.option_add(f"*TCombobox*Listbox.{option}", value)
+
+
+def field(parent, **kw):
+    return tk.Entry(parent, bg=FIELD, fg=TEXT, insertbackground=TEXT, relief=tk.FLAT,
+                    font=("Segoe UI", 11), **kw)
+
+
+def link(parent, text, command):
+    label = tk.Label(parent, text=text, bg=BG, fg=ACCENT, cursor="hand2", font=("Segoe UI", 9))
+    label.bind("<Button-1>", lambda e: command())
+    return label
+
+
 class KeySetup(tk.Toplevel):
-    """The Setup API Keys window: one row per provider. A key is tested before it is saved."""
+    """Pick a provider, paste a key, Add. A key is tested before it is saved."""
 
     def __init__(self, app):
         super().__init__(app, bg=BG, padx=24, pady=18)
         self.app = app
-        self.title("Setup API Keys")
+        self.title("API Providers")
         self.resizable(False, False)
-        tk.Label(self, text="Connect one or more providers", bg=BG, fg=TEXT,
-                 font=("Segoe UI", 13)).pack(anchor="w")
-        tk.Label(self, text="Groq or Gemini alone is enough. With more than one, the others are backups.\n"
-                            "Keys are stored in Windows Credential Manager on this PC.",
-                 bg=BG, fg=DIM, font=("Segoe UI", 9), justify=tk.LEFT).pack(anchor="w", pady=(4, 6))
-        self.rows = {p.id: self._row(p) for p in PROVIDERS}
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        tk.Label(self, text="Add API Provider", bg=BG, fg=TEXT, font=("Segoe UI", 13)).pack(anchor="w")
+        self.choice = ttk.Combobox(self, values=[p.label for p in PROVIDERS], state="readonly",
+                                   font=("Segoe UI", 11))
+        self.choice.current(0)
+        self.choice.bind("<<ComboboxSelected>>", lambda e: self.pick())
+        self.choice.pack(fill=tk.X, pady=(10, 8))
+        line = tk.Frame(self, bg=BG)
+        line.pack(fill=tk.X)
+        self.entry = field(line, show="\u2022", width=36)
+        self.entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=5, padx=(0, 8))
+        self.entry.bind("<Return>", lambda e: self.submit(self.entry.get()))
+        button(line, "Add", lambda: self.submit(self.entry.get()), ACCENT).pack(side=tk.LEFT)
+        links = tk.Frame(self, bg=BG)
+        links.pack(fill=tk.X, pady=(6, 0))
+        link(links, "Get a key", lambda: webbrowser.open(self.provider.key_page)).pack(side=tk.LEFT)
+        self.opencode = link(links, "Use OpenCode's key", lambda: self.submit(self.found))
+        self.note = tk.Label(self, bg=BG, fg=DIM, font=("Segoe UI", 9))
+        self.note.pack(anchor="w", pady=(4, 0))
+        tk.Frame(self, bg=FIELD, height=1).pack(fill=tk.X, pady=(8, 10))
+        self.added = tk.Frame(self, bg=BG)
+        self.added.pack(fill=tk.X)
+        self.pick()
         self.refresh()
+        self.entry.focus_set()
 
-    def _row(self, p):
-        box = tk.Frame(self, bg=BG)
-        box.pack(fill=tk.X, pady=(12, 0))
-        top = tk.Frame(box, bg=BG)
-        top.pack(fill=tk.X)
-        dot = tk.Label(top, text="\u25cf", bg=BG, font=("Segoe UI", 12))
-        dot.pack(side=tk.LEFT)
-        tk.Label(top, text=p.name, bg=BG, fg=TEXT, font=("Segoe UI", 11, "bold")).pack(side=tk.LEFT, padx=(4, 8))
-        tk.Label(top, text=p.does, bg=BG, fg=DIM, font=("Segoe UI", 9)).pack(side=tk.LEFT)
-        line = tk.Frame(box, bg=BG)
-        line.pack(fill=tk.X, pady=4)
-        entry = tk.Entry(line, show="\u2022", width=34, font=("Segoe UI", 11))
-        entry.pack(side=tk.LEFT, padx=(0, 8), ipady=3)
-        entry.bind("<Return>", lambda e: self.submit(p, entry.get()))
-        button(line, "Test and save", lambda: self.submit(p, entry.get()), ACCENT).pack(side=tk.LEFT)
-        button(line, "Get a key", lambda: webbrowser.open(p.key_page)).pack(side=tk.LEFT, padx=8)
-        found = opencode_key(p)
-        if found:
-            button(line, "Use OpenCode's key", lambda: self.submit(p, found)).pack(side=tk.LEFT, padx=(0, 8))
-        remove = button(line, "Remove", lambda: self.remove(p))
-        remove.pack(side=tk.LEFT)
-        note = tk.Label(box, bg=BG, fg=DIM, font=("Segoe UI", 9))
-        note.pack(anchor="w")
-        return {"dot": dot, "entry": entry, "note": note, "remove": remove}
+    @property
+    def provider(self):
+        return PROVIDERS[self.choice.current()]
+
+    def pick(self):
+        self.choice.selection_clear()
+        self.entry.delete(0, tk.END)
+        self.say("Paste your key. One provider is enough; more are backups.", DIM)
+        self.found = opencode_key(self.provider)
+        self.opencode.pack_forget()
+        if self.found:
+            self.opencode.pack(side=tk.LEFT, padx=14)
 
     def refresh(self):
-        for p in PROVIDERS:
-            row, (color, note) = self.rows[p.id], self.app.status.get(p.id, (GREY, "Not connected"))
-            row["dot"].config(fg=color)
-            row["note"].config(text=note, fg=RED if color == RED else DIM)
-            row["remove"].config(state=tk.NORMAL if saved_key(p) else tk.DISABLED)
+        for w in self.added.winfo_children():
+            w.destroy()
+        shown = [p for p in PROVIDERS if p.id in self.app.status]
+        if not shown:
+            tk.Label(self.added, text="Nothing added yet", bg=BG, fg=DIM, font=("Segoe UI", 10)).pack(anchor="w")
+        for p in shown:
+            color, note = self.app.status[p.id]
+            row = tk.Frame(self.added, bg=BG)
+            row.pack(fill=tk.X, pady=3)
+            tk.Label(row, text="\u25cf", bg=BG, fg=color, font=("Segoe UI", 12)).pack(side=tk.LEFT)
+            tk.Label(row, text=p.name, bg=BG, fg=TEXT, font=("Segoe UI", 11)).pack(side=tk.LEFT, padx=(4, 8))
+            tk.Label(row, text=note, bg=BG, fg=RED if color == RED else DIM,
+                     font=("Segoe UI", 9)).pack(side=tk.LEFT)
+            if saved_key(p):
+                button(row, "Remove", lambda p=p: self.remove(p)).pack(side=tk.RIGHT)
+            else:
+                tk.Label(row, text=f"from {p.env}", bg=BG, fg=DIM, font=("Segoe UI", 9)).pack(side=tk.RIGHT)
 
-    def say(self, p, text, color=RED):
-        self.rows[p.id]["note"].config(text=text, fg=color)
+    def say(self, text, color=RED):
+        self.note.config(text=text, fg=color)
 
-    def submit(self, p, key):
-        key = key.strip()
+    def submit(self, key):
+        p, key = self.provider, key.strip()
         if not key or not key.isascii() or not key.isprintable() or " " in key:
-            self.say(p, "Paste the whole key first.")
+            self.say("Paste the whole key first.")
             return
-        self.say(p, "Testing\u2026", DIM)
+        self.say(f"Testing {p.name}\u2026", DIM)
 
         def work():
             client, error = Client(p, key), None
@@ -429,26 +474,171 @@ class KeySetup(tk.Toplevel):
             except Exception as e:  # noqa: BLE001
                 print("saving the key failed:", type(e).__name__)
                 error = "Windows couldn't save the key."
-            self.app.ui.put(lambda: self.done(p, client, error))
+            self.app.ui.put(lambda: self.done(client, error))
         threading.Thread(target=work, daemon=True).start()
 
-    def done(self, p, client, error):
+    def done(self, client, error):
         if not error:
             self.app.connect(client, GREEN, "Connected")
         if self.winfo_exists():
             if error:
-                self.say(p, error)
+                self.say(error)
             else:
-                self.rows[p.id]["entry"].delete(0, tk.END)
+                self.entry.delete(0, tk.END)
+                self.say(f"{client.provider.name} added.", DIM)
 
     def remove(self, p):
         delete_key(p)
         self.app.disconnect(p)
 
+    def close(self):
+        self.destroy()
+        if self.app.pool.clients and not self.app.settings["voice_done"]:
+            self.app.voice_setup()              # first time only
+
+
+class VoiceSetup(tk.Toplevel):
+    """Sets the mic level from two seconds of quiet and a short read-aloud, and keeps the word list."""
+    QUIET_S, MAX_READ_S = 2.0, 45
+
+    def __init__(self, app):
+        super().__init__(app, bg=BG, padx=24, pady=18)
+        self.app = app
+        self.title("Voice Setup")
+        self.resizable(False, False)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.stage, self.stream = "idle", None          # idle, quiet, reading, checking
+        self.blocks: list = []
+        self.head = tk.Label(self, text="Read this out loud", bg=BG, fg=TEXT, font=("Segoe UI", 13))
+        self.head.pack(anchor="w")
+        tk.Label(self, text=voice.PASSAGE, bg=FIELD, fg=TEXT, font=("Segoe UI", 12), wraplength=440,
+                 justify=tk.LEFT, padx=14, pady=12).pack(fill=tk.X, pady=(10, 8))
+        self.meter = tk.Canvas(self, height=6, bg=FIELD, highlightthickness=0)
+        self.meter.pack(fill=tk.X)
+        self.bar = self.meter.create_rectangle(0, 0, 0, 6, width=0, fill=ACCENT)
+        self.note = tk.Label(self, bg=BG, fg=DIM, font=("Segoe UI", 9), wraplength=460, justify=tk.LEFT)
+        self.note.pack(anchor="w", pady=(8, 8))
+        self.go = button(self, "Start", self.press, ACCENT)
+        self.go.pack(anchor="w")
+        tk.Frame(self, bg=FIELD, height=1).pack(fill=tk.X, pady=14)
+        tk.Label(self, text="Names or words to spell right, separated by commas", bg=BG, fg=TEXT,
+                 font=("Segoe UI", 10)).pack(anchor="w")
+        line = tk.Frame(self, bg=BG)
+        line.pack(fill=tk.X, pady=(6, 0))
+        self.words = field(line, width=40)
+        self.words.insert(0, ", ".join(app.settings["words"]))
+        self.words.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=5, padx=(0, 8))
+        self.words.bind("<Return>", lambda e: self.close())
+        button(line, "Save", self.close).pack(side=tk.LEFT)
+        self.say("Press Start and stay quiet for two seconds, then read in your normal voice. "
+                 "The recording goes to your provider for a check and isn't saved here.")
+
+    def say(self, text, color=DIM):
+        self.note.config(text=text, fg=color)
+
+    def press(self):
+        if self.stage == "idle":
+            self.start()
+        elif self.stage == "reading":
+            self.finish()
+
+    def start(self):
+        if self.app.phase != "idle":
+            self.say("Finish your dictation first.", RED)
+            return
+        self.blocks = blocks = []
+        try:
+            self.stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=BLOCK,
+                                         callback=lambda data, *_: blocks.append(data[:, 0].copy()))
+            self.stream.start()
+        except Exception as e:  # noqa: BLE001
+            print("microphone:", e)
+            self.stop_mic()
+            self.say("Can't open the microphone.", RED)
+            return
+        self.stage = "quiet"
+        self.head.config(text="Shh, stay quiet\u2026")
+        self.go.config(text="Wait\u2026", state=tk.DISABLED)
+        self.say("Listening to your room.")
+        self.tick()
+
+    def tick(self):
+        if self.stage not in ("quiet", "reading"):
+            return
+        seconds = len(self.blocks) * BLOCK / SAMPLE_RATE
+        level = volume(self.blocks[-1]) if self.blocks else 0.0
+        self.meter.coords(self.bar, 0, 0, self.meter.winfo_width() * min(1.0, (level / 0.15) ** 0.5), 6)
+        if self.stage == "quiet" and seconds >= self.QUIET_S:
+            self.stage, self.split = "reading", len(self.blocks)
+            self.head.config(text="Now read this out loud")
+            self.go.config(text="Done", state=tk.NORMAL)
+            self.say("Press Done when you finish.")
+        elif self.stage == "reading" and seconds >= self.MAX_READ_S:
+            self.finish()
+            return
+        self.after(50, self.tick)
+
+    def stop_mic(self):
+        if self.stream:
+            self.stream.close()
+            self.stream = None
+
+    def finish(self):
+        self.stop_mic()
+        self.stage = "checking"
+        self.meter.coords(self.bar, 0, 0, 0, 6)
+        self.go.config(text="Checking\u2026", state=tk.DISABLED)
+        blocks, self.blocks = self.blocks, []
+        skip = 10                                       # opening a mic often makes a click
+        result = voice.measure([volume(b) for b in blocks[skip:self.split]],
+                               [volume(b) for b in blocks[self.split:]])
+        if not result:
+            self.end("Your voice wasn't much louder than the room. Move closer to the mic or find "
+                     "a quieter spot, then try again.", RED)
+            return
+        self.app.settings["min_level"], self.app.settings["noise_ratio"] = result
+        self.save()
+        audio = np.concatenate(blocks[self.split:])
+
+        def work():
+            try:
+                score = voice.match(self.app.pool.transcribe(audio))
+                if score >= 0.85:
+                    text, color = f"All set. It understood {score:.0%} of the words.", GREEN
+                else:
+                    text, color = (f"Mic level set, but it only understood {score:.0%} of the words. "
+                                   "Try again closer to the mic, reading the whole text."), RED
+            except DictationError as e:
+                text, color = f"Mic level set. Couldn't check the words: {e}", RED
+            self.app.ui.put(lambda: self.winfo_exists() and self.end(text, color))
+        threading.Thread(target=work, daemon=True).start()
+
+    def end(self, text, color):
+        self.stage = "idle"
+        self.head.config(text="Read this out loud")
+        self.go.config(text="Try again", state=tk.NORMAL)
+        self.say(text, color)
+
+    def save(self):
+        settings = self.app.settings
+        settings["words"], settings["voice_done"] = voice.parse_words(self.words.get()), True
+        self.app.pool.words = tuple(settings["words"])
+        try:
+            voice.save(settings)
+        except OSError as e:
+            print("saving settings failed:", e)
+
+    def close(self):
+        self.stop_mic()
+        self.stage = "idle"
+        self.save()
+        self.destroy()
+
 
 class DictationStation(tk.Tk):
     def __init__(self):
         super().__init__()
+        dark_dropdown(self)
         self.title("DictationStation")
         self.configure(bg=BG)
         self.resizable(False, False)
@@ -468,7 +658,8 @@ class DictationStation(tk.Tk):
         for event in ("<Button-1>", "<Return>", "<space>"):
             self.api.bind(event, lambda e: self.setup_key())
         self.api_note = tk.Label(self, bg=BG, fg=DIM, font=("Segoe UI", 9))
-        self.api_note.pack(pady=(2, 18))
+        self.api_note.pack(pady=(2, 10))
+        button(self, "Voice setup", self.voice_setup).pack(pady=(0, 20))
         self.overlay = Overlay(self)
         self.ui: queue.Queue = queue.Queue()        # Tk may only be touched from this thread
         self.phase = "idle"                         # idle, recording, finishing
@@ -482,7 +673,9 @@ class DictationStation(tk.Tk):
             raise DictationError("Windows refused the keyboard shortcut.")
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.key_window = None
-        self.pool = Pool()
+        self.voice_window = None
+        self.settings = voice.load()
+        self.pool = Pool(words=self.settings["words"])
         self.status: dict = {}                      # provider id -> (colour, note)
         for p in PROVIDERS:
             key = load_key(p)
@@ -524,8 +717,6 @@ class DictationStation(tk.Tk):
         ready = "Connected: " + ", ".join(names)
         if not colors:
             color, note = GREY, "Not connected"
-        elif not self.pool.has_speech:
-            color, note = AMBER, "Add Groq or Gemini for speech. Click to set up."
         elif AMBER in colors:
             color, note = AMBER, "Checking\u2026"
         elif not names:
@@ -547,6 +738,14 @@ class DictationStation(tk.Tk):
         else:
             self.key_window = KeySetup(self)
 
+    def voice_setup(self):
+        if not self.pool.clients:
+            self.setup_key()
+        elif self.voice_window and self.voice_window.winfo_exists():
+            self.voice_window.lift()
+        else:
+            self.voice_window = VoiceSetup(self)
+
     def _pump(self):
         while True:
             try:
@@ -558,6 +757,9 @@ class DictationStation(tk.Tk):
 
     def toggle(self):
         if self.phase == "idle":
+            setup = self.voice_window
+            if setup and setup.winfo_exists() and setup.stage != "idle":
+                return                              # the mic is busy with Voice Setup
             self.start()
         elif self.phase == "recording":
             self.finish()
@@ -574,7 +776,7 @@ class DictationStation(tk.Tk):
         self.overlay.set_status("Starting\u2026", DIM)
         self.overlay.show()
         self.update_idletasks()
-        session = Session(self.pool, lambda text, pending: self.ui.put(
+        session = Session(self.pool, dict(self.settings), lambda text, pending: self.ui.put(
             lambda: self.session is session and self.overlay.set_text(text, pending)))
         try:
             self.stream = sd.InputStream(

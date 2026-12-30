@@ -12,19 +12,20 @@ You need Windows and [Python 3.10 or newer](https://www.python.org/downloads/).
 
 1. On this page, click **Code**, then **Download ZIP**, and unzip it. Or clone the repo.
 2. Double-click `DictationStation.bat`. The first run installs what it needs into a `.venv` folder here.
-3. Click the round **API** button, paste a key from any provider below, and press **Test and save**.
+3. Click the round **API** button, pick a provider, paste your key and press **Add**.
+4. Close that window and **Voice Setup** opens: read a short text aloud so it can set the level for your mic and voice, and list any names it should spell right. You can redo it any time.
 
-| Provider | Speech | Edits | Get a key |
-| --- | --- | --- | --- |
-| Groq (fastest) | Yes | Yes | [console.groq.com/keys](https://console.groq.com/keys) |
-| Gemini | Yes | Yes | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) |
-| OpenRouter | No | Yes | [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys) |
+| Provider | Cost | Get a key |
+| --- | --- | --- |
+| Groq (fastest) | Free plan, or paid | [console.groq.com/keys](https://console.groq.com/keys) |
+| OpenAI | Paid | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) |
+| Gemini | Free plan, or paid | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) |
 
-**Groq or Gemini alone is enough.** Add more than one and they back each other up, in the order above.
+**One is enough.** If you add more, the next one takes over when one fails, in the order above.
 
 The circle shows the status: grey is no key, green is ready, amber needs a look, red means nothing works.
 
-Keys are stored in Windows Credential Manager, not in a file. You can also set `GROQ_API_KEY`, `GEMINI_API_KEY` or `OPENROUTER_API_KEY`. If you use OpenCode, a button can copy a key you already have there.
+Keys are stored in Windows Credential Manager, not in a file. You can also set `GROQ_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY`. If you use OpenCode, a link can copy a key you already have there. Voice Setup saves the mic level and your word list in `settings.json`; it doesn't save the recording.
 
 ## Use
 
@@ -50,7 +51,8 @@ Need the words themselves? Commands are judged by meaning, so "tell the editor t
 
 | File | What it does |
 | --- | --- |
-| `dictationstation.py` | Shortcut, microphone, overlay, key setup and paste |
+| `dictationstation.py` | Shortcut, microphone, windows and paste |
+| `voice.py` | Voice Setup: mic level and word list |
 | `providers.py` | Providers, speech-to-text, spoken edit commands and key storage |
 
 ## License
