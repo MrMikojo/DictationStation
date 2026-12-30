@@ -6,6 +6,8 @@ Say *"Email the team on Friday. Cut that. Email the team on Monday add a comma h
 
 > Email the team on Monday, after lunch.
 
+![Speaking a sentence, saying "cut that", and watching the text correct itself](docs/demo.gif)
+
 ## Setup
 
 You need Windows and [Python 3.10 or newer](https://www.python.org/downloads/).
@@ -23,11 +25,19 @@ You need Windows and [Python 3.10 or newer](https://www.python.org/downloads/).
 
 **One is enough.** If you add more, the next one takes over when one fails, in the order above.
 
+<img src="docs/providers.png" width="400" alt="Add API Provider window with a dropdown, a key box and two connected providers">
+
 The circle shows the status: grey is no key, green is ready, amber needs a look, red means nothing works.
 
 Keys are stored in Windows Credential Manager, not in a file. You can also set `GROQ_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY`. If you use OpenCode, a link can copy a key you already have there. The mic level, your dictionary and your corrections are saved in `.dictationstation` in your Windows user folder, so they survive updates; recordings aren't.
 
+### Voice Setup
+
+<img src="docs/voice-setup.png" width="480" alt="Voice Setup, step 1 of 4, with a short text to read aloud">
+
 ## Use
+
+<img src="docs/main.png" width="360" alt="The main window with a green API circle and three buttons">
 
 | Do this | To |
 | --- | --- |
@@ -39,6 +49,8 @@ Things you can say: "cut that", "scratch that", "delete the last word", "add a c
 Need the words themselves? Commands are judged by meaning, so "tell the editor to cut that scene" is typed as is. To be sure, say "quote" or "literally" first: "he yelled quote cut that".
 
 ### Your dictionary
+
+<img src="docs/dictionary.png" width="560" alt="The dictionary, with two names and two shortcuts">
 
 Click **Dictionary** to add:
 
@@ -56,7 +68,7 @@ Click **Fix last result** and type what it should have written. The tool sends y
 - **Your speech and text are sent to the providers you connect.** Don't dictate passwords or secrets, and check each provider's data terms, especially on free plans.
 - Providers have usage limits and may charge you, depending on your plan. Each pause uses one speech request.
 - If no provider can transcribe and `openai-whisper` is installed (`.venv\Scripts\pip install openai-whisper`), local Whisper takes over. If the clean-up fails, your raw words are put on the clipboard.
-- A moving line shows it hears you until the first words appear. It lights up when it picks up speech.
+- A moving wave shows it hears you until the first words appear. It lights up when it picks up speech.
 - The text updates when you pause, not word by word. English only for now.
 - Windows doesn't allow pasting into programs running as administrator.
 - Copied text is put back on the clipboard afterwards; copied images and files are not.
