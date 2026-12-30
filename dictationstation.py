@@ -4,6 +4,7 @@ The text is built live in a small overlay and pasted where the cursor is. Spoken
 commands such as "cut that" or "add a comma here" are applied, not typed.
 Esc throws the dictation away. Close the DictationStation window to quit.
 """
+import collections
 import ctypes
 import os
 import queue
@@ -262,11 +263,11 @@ class Session:
         self._workers[2].join()
         if self.cancelled or not self.lines:
             return "", True
-        if self.edited_lines < len(self.lines):
-            try:
-                self._edit()
-            except DictationError as e:
-                print("clean-up failed:", e)
+        try:
+            self._edit()                    # the live text came from a smaller model
+        except DictationError as e:
+            print("final clean-up failed:", e)
+            if self.edited_lines < len(self.lines):
                 return " ".join(self.lines), False
         return self.edited, True
 
@@ -344,12 +345,45 @@ class Session:
 BG, TEXT, DIM, ACCENT, RED = "#1f1e1d", "#f2efe9", "#9b968e", "#d97757", "#e07070"
 GREEN, AMBER, GREY = "#4fa873", "#b07d2b", "#5a5651"
 FIELD = "#2f2d2b"
+SHADE = "#7d4a39"                       # a darker ACCENT, for the wave at the back
 
 
 def button(parent, text, command, color="#3a3836"):
     return tk.Button(parent, text=text, command=command, bg=color, fg=TEXT, activebackground=color,
                      activeforeground=TEXT, relief=tk.FLAT, padx=12, pady=4, cursor="hand2",
                      font=("Segoe UI", 9))
+
+
+class VoiceLine(tk.Canvas):
+    """Two woven waves, flat when quiet. Together they make a lips shape: full in the middle, closed at the corners."""
+    H = 56
+    WAVES = 5                               # waves across the whole line
+
+    def __init__(self, parent, width):
+        super().__init__(parent, width=width, height=self.H, bg=BG, highlightthickness=0)
+        self.x = np.linspace(-1, 1, 161)
+        lips = np.clip(1 - (self.x / 0.8) ** 2, 0, None) ** 1.5
+        self.upper = 21 * lips * (1 - 0.35 * np.exp(-(self.x / 0.1) ** 2))      # with the dip of an upper lip
+        self.lower = 23 * lips
+        self.xs = (self.x + 1) / 2 * width
+        # (line, colour while speaking, how far it is shifted); the front wave is drawn last
+        self.lines = [(self.create_line(0, 0, 1, 0, width=2, smooth=True), color, shift)
+                      for color, shift in ((SHADE, 0.5), (ACCENT, 0.0))]
+        self.reset()
+
+    def reset(self):
+        self.swing = 0.0
+        self.draw(0.0, 1.0)
+
+    def draw(self, level, speech_level):
+        loud = min(1.0, max(0.0, level / speech_level - 0.6) / 8) ** 0.6
+        self.swing += (loud - self.swing) * (0.3 if loud > self.swing else 0.1)         # quick up, slow down
+        phase = 0.6 * time.monotonic()
+        for line, color, shift in self.lines:
+            wave = np.sin(2 * np.pi * (self.WAVES / 2 * self.x - phase - shift))
+            ys = self.H / 2 - self.swing * wave * np.where(wave > 0, self.upper, self.lower)
+            self.coords(line, *np.column_stack((self.xs, ys)).ravel().tolist())
+            self.itemconfig(line, fill=color if self.swing > 0.1 else DIM)
 
 
 class Overlay(tk.Toplevel):
@@ -372,6 +406,7 @@ class Overlay(tk.Toplevel):
                             highlightthickness=0, padx=16, pady=2, state=tk.DISABLED, takefocus=0)
         self.body.tag_configure("pending", foreground=DIM)
         self.body.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
+        self.scope = VoiceLine(self, self.W - 32)
         self.hide()
         self.update_idletasks()
         hwnd = user32.GetAncestor(self.winfo_id(), 2)
@@ -385,11 +420,20 @@ class Overlay(tk.Toplevel):
     def hide(self):
         self.geometry(f"{self.W}x{self.H}+-9000+-9000")     # moving it avoids focus changes
 
+    def show_scope(self, on=True):
+        if on:
+            self.scope.reset()
+            self.scope.place(x=16, y=(self.H + 20 - self.scope.H) // 2)
+        else:
+            self.scope.place_forget()
+
     def set_status(self, text, color=ACCENT):
         self.status.config(text=text)
         self.dot.config(fg=color)
 
     def set_text(self, text, pending=""):
+        if text or pending:
+            self.show_scope(False)
         self.body.config(state=tk.NORMAL)
         self.body.delete("1.0", tk.END)
         self.body.insert(tk.END, text)
@@ -561,9 +605,9 @@ class VoiceSetup(tk.Toplevel):
         self.text = tk.Label(self, bg=FIELD, fg=TEXT, font=("Segoe UI", 12), wraplength=440, width=48,
                              justify=tk.LEFT, anchor="nw", padx=14, pady=12)
         self.text.pack(fill=tk.X, pady=(10, 8))
-        self.meter = tk.Canvas(self, height=6, bg=FIELD, highlightthickness=0)
-        self.meter.pack(fill=tk.X)
-        self.bar = self.meter.create_rectangle(0, 0, 0, 6, width=0, fill=ACCENT)
+        self.update_idletasks()
+        self.meter = VoiceLine(self, self.text.winfo_reqwidth())
+        self.meter.pack()
         self.note = tk.Label(self, bg=BG, fg=DIM, font=("Segoe UI", 9), wraplength=460, justify=tk.LEFT)
         self.note.pack(anchor="w", pady=8)
         line = tk.Frame(self, bg=BG)
@@ -660,8 +704,8 @@ class VoiceSetup(tk.Toplevel):
         if self.stage not in ("quiet", "reading"):
             return
         seconds = len(self.blocks) * BLOCK / SAMPLE_RATE
-        level = volume(self.blocks[-1]) if self.blocks else 0.0
-        self.meter.coords(self.bar, 0, 0, self.meter.winfo_width() * min(1.0, (level / 0.15) ** 0.5), 6)
+        level = max((volume(b) for b in self.blocks[-4:]), default=0.0)
+        self.meter.draw(level, min(self.app.settings["min_level"], 0.004))      # not set yet on a first run
         if self.stage == "quiet" and seconds >= self.QUIET_S:
             self.split = len(self.blocks)
             self.quiet = [volume(b) for b in self.blocks[10:self.split]]
@@ -669,7 +713,7 @@ class VoiceSetup(tk.Toplevel):
         elif self.stage == "reading" and seconds >= self.MAX_READ_S:
             self.finish()
             return
-        self.after(50, self.tick)
+        self.after(33, self.tick)
 
     def stop_mic(self):
         if self.stream:
@@ -679,7 +723,7 @@ class VoiceSetup(tk.Toplevel):
     def finish(self):
         self.stop_mic()
         self.stage = "checking"
-        self.meter.coords(self.bar, 0, 0, 0, 6)
+        self.meter.reset()
         self.go.config(text="Checking\u2026", state=tk.DISABLED)
         blocks, self.blocks = self.blocks[self.split:], []
         levels = [volume(b) for b in blocks]
@@ -1054,7 +1098,12 @@ class DictationStation(tk.Tk):
         session = Session(self.pool, dict(self.settings), lambda text, pending: self.ui.put(
             lambda: self.session is session and self.overlay.set_text(text, pending)))
         try:
-            self.stream, _ = open_mic(self.settings["mic"], session.feed)
+            sound = collections.deque([0.0], maxlen=4)      # volume of the last 0.12 s
+
+            def hear(block):
+                session.feed(block)
+                sound.append(volume(block))
+            self.stream, _ = open_mic(self.settings["mic"], hear)
         except Exception as e:  # noqa: BLE001
             print("microphone:", e)
             session.cancel()
@@ -1063,6 +1112,13 @@ class DictationStation(tk.Tk):
             return
         self.session, self.phase = session, "recording"
         self.overlay.set_status("Listening")
+        self.overlay.show_scope()
+        self._animate(session, sound)
+
+    def _animate(self, session, sound):
+        if self.session is session and self.phase == "recording" and self.overlay.scope.winfo_manager():
+            self.overlay.scope.draw(max(list(sound)), self.settings["min_level"])
+            self.after(33, lambda: self._animate(session, sound))
 
     def _stop_mic(self):
         if self.stream:
@@ -1072,6 +1128,7 @@ class DictationStation(tk.Tk):
     def finish(self):
         self.phase = "finishing"
         self._stop_mic()
+        self.overlay.show_scope(False)
         self.overlay.set_status("Finishing\u2026", DIM)
         threading.Thread(target=self._deliver, args=(self.session,), daemon=True).start()
 
@@ -1113,6 +1170,7 @@ class DictationStation(tk.Tk):
         self.overlay.hide()
 
     def message(self, text):
+        self.overlay.show_scope(False)
         self.overlay.set_status(text, RED)
         self.overlay.show()
         self.hide_job = self.after(3500, self.overlay.hide)

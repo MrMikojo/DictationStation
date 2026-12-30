@@ -56,6 +56,7 @@ Click **Fix last result** and type what it should have written. The tool sends y
 - **Your speech and text are sent to the providers you connect.** Don't dictate passwords or secrets, and check each provider's data terms, especially on free plans.
 - Providers have usage limits and may charge you, depending on your plan. Each pause uses one speech request.
 - If no provider can transcribe and `openai-whisper` is installed (`.venv\Scripts\pip install openai-whisper`), local Whisper takes over. If the clean-up fails, your raw words are put on the clipboard.
+- A moving line shows it hears you until the first words appear. It lights up when it picks up speech.
 - The text updates when you pause, not word by word. English only for now.
 - Windows doesn't allow pasting into programs running as administrator.
 - Copied text is put back on the clipboard afterwards; copied images and files are not.
