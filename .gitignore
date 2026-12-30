@@ -5,3 +5,6 @@ venv/
 app.log
 .env
 settings.json
+build/
+dist/
+*.spec

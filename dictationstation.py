@@ -18,7 +18,9 @@ from tkinter import ttk
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if sys.stdout is None or sys.stderr is None:        # started with pythonw: no console
-    _log = open(os.path.join(APP_DIR, "app.log"), "a", encoding="utf-8", buffering=1)
+    _dir = os.path.join(os.path.expanduser("~"), ".dictationstation")
+    os.makedirs(_dir, exist_ok=True)
+    _log = open(os.path.join(_dir, "app.log"), "a", encoding="utf-8", buffering=1)
     sys.stdout = sys.stdout or _log
     sys.stderr = sys.stderr or _log
 
@@ -1151,7 +1153,7 @@ class DictationStation(tk.Tk):
                 note = "Clean-up failed. Your raw words are on the clipboard."
         except Exception as e:  # noqa: BLE001
             print("dictation failed:", repr(e))
-            note = str(e) if isinstance(e, DictationError) else "Something went wrong. See app.log."
+            note = str(e) if isinstance(e, DictationError) else "Something went wrong. See app.log in the .dictationstation folder."
         self.ui.put(lambda: self._end(session, note))
 
     def _end(self, session, note):
@@ -1180,7 +1182,28 @@ class DictationStation(tk.Tk):
         self.destroy()
 
 
+def self_test():
+    """Used by the build: opens everything the packed app needs, then exits. Nothing is recorded or sent."""
+    code = 1
+    try:
+        import win32timezone  # noqa: F401  pywin32 needs it to read saved keys
+        app = DictationStation()
+        try:
+            find_mics(refresh=True)
+        except DictationError:
+            pass  # a build machine has no microphone
+        KeySetup(app)
+        Dictionary(app)
+        app.update()
+        code = 0
+    except Exception:
+        traceback.print_exc()
+    os._exit(code)
+
+
 def main():
+    if "--self-test" in sys.argv:
+        self_test()
     ctypes.windll.shcore.SetProcessDpiAwareness(1)
     mutex = kernel32.CreateMutexW(None, False, "DictationStation")
     already_running = ctypes.get_last_error() == 183

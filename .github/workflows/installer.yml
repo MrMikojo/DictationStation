@@ -1,0 +1,78 @@
+name: Installer
+
+# Builds the installer and tries it on a clean Windows PC. A tag such as v1.0.0 also publishes it.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["**.md", "docs/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Pack the app
+        run: |
+          pip install -q -r requirements.txt pyinstaller==6.22.3
+          pyinstaller --noconfirm --windowed --name DictationStation --icon icon.ico --add-data "icon.ico;." --hidden-import win32timezone dictationstation.py
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Build the installer
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          $version = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME.TrimStart("v") } else { "0.0.0" }
+          & $iscc /Q "/DVersion=$version" installer.iss
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Install with one double-click, run, uninstall
+        run: |
+          $app = "$env:LOCALAPPDATA\Programs\DictationStation"
+          Start-Process dist\DictationStation-Setup.exe     # no options: nobody is here to click anything
+          $end = (Get-Date).AddSeconds(90)
+          while (-not (Get-Process DictationStation -ErrorAction SilentlyContinue)) {
+            if ((Get-Date) -gt $end) { throw "The app didn't open by itself after the install" }
+            Start-Sleep 1
+          }
+          Start-Sleep 5
+          $running = Get-Process DictationStation -ErrorAction SilentlyContinue
+          if (-not $running) { throw "The app closed right after it opened" }
+          "Opened by itself: $($running.MainWindowTitle)"
+          $running | Stop-Process -Force
+          Start-Sleep 2
+          $test = Start-Process "$app\DictationStation.exe" "--self-test" -PassThru
+          $null = $test.Handle
+          if (-not $test.WaitForExit(60000)) { throw "The self-test hung" }
+          if ($test.ExitCode) { Get-Content "$HOME\.dictationstation\app.log"; throw "The self-test failed" }
+          foreach ($folder in "Desktop", "Programs") {
+            $link = Join-Path ([Environment]::GetFolderPath($folder)) "DictationStation.lnk"
+            if (-not (Test-Path $link)) { throw "No shortcut: $link" }
+          }
+          Start-Process "$app\unins000.exe" "/VERYSILENT" -Wait
+          Start-Sleep 3
+          if (Test-Path "$app\DictationStation.exe") { throw "The uninstall left the app behind" }
+          "Install, start, self-test, shortcuts and uninstall all work"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer
+          path: dist/DictationStation-Setup.exe
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: installer
+      - run: gh release create "$GITHUB_REF_NAME" DictationStation-Setup.exe --repo "$GITHUB_REPOSITORY" --title "DictationStation ${GITHUB_REF_NAME#v}" --notes "Download **DictationStation-Setup.exe** and double-click it. No Python needed."
+        env:
+          GH_TOKEN: ${{ github.token }}
