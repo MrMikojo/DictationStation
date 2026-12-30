@@ -192,6 +192,38 @@ def transcribe_offline(audio: np.ndarray) -> str:
     return clean_segment(_local_model.transcribe(audio, language="en", fp16=False)["text"])
 
 
+# ------------------------------------------------------------------ microphone
+def find_mics(refresh: bool) -> tuple[dict, str]:
+    """({name: device index}, name of the Windows default). Refresh only while no mic is open."""
+    if refresh:
+        sd._terminate()                 # otherwise mics plugged in after the start are never seen
+        sd._initialize()
+    for api in sd.query_hostapis():
+        if "WASAPI" in api["name"]:
+            devices = {i: sd.query_devices(i) for i in api["devices"]}
+            mics = {d["name"]: i for i, d in devices.items() if d["max_input_channels"]}
+            default = devices.get(api["default_input_device"])
+            return mics, default["name"] if default else ""
+    return {}, ""
+
+
+def open_mic(name: str, on_block):
+    """Start the named mic, or the Windows default if it's gone. Returns (stream, its name)."""
+    mics, default = find_mics(refresh=True)
+    name = name if name in mics else default
+    options = {}
+    if name:
+        options = {"device": mics[name], "extra_settings": sd.WasapiSettings(auto_convert=True)}
+    stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=BLOCK,
+                            callback=lambda data, *_: on_block(data[:, 0].copy()), **options)
+    try:
+        stream.start()
+    except Exception:
+        stream.close()
+        raise
+    return stream, name or "your microphone"
+
+
 def volume(block: np.ndarray) -> float:
     return float(np.sqrt(np.mean(block ** 2)))
 
@@ -241,7 +273,8 @@ class Session:
     def _split_loop(self):
         """Cut the audio into segments at pauses."""
         block_s = BLOCK / SAMPLE_RATE
-        noise, buf, speech_s, quiet_s = 0.004, [], 0.0, 0.0
+        noise = self.settings["min_level"] / self.settings["noise_ratio"]
+        buf, speech_s, quiet_s = [], 0.0, 0.0
         while (block := self._block_q.get()) is not None:
             level = volume(block)
             loud = level > max(self.settings["min_level"], noise * self.settings["noise_ratio"])
@@ -509,6 +542,14 @@ class VoiceSetup(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.stage, self.stream = "idle", None          # idle, quiet, reading, checking
         self.blocks: list = []
+        tk.Label(self, text="Microphone", bg=BG, fg=TEXT, font=("Segoe UI", 10)).pack(anchor="w")
+        mics, default = find_mics(refresh=app.stream is None)
+        self.names = ["", *mics]
+        self.mic = ttk.Combobox(self, state="readonly", font=("Segoe UI", 10),
+                                values=[f"Windows default: {default or 'none'}", *mics])
+        self.mic.current(self.names.index(app.settings["mic"]) if app.settings["mic"] in mics else 0)
+        self.mic.bind("<<ComboboxSelected>>", lambda e: self.pick_mic())
+        self.mic.pack(fill=tk.X, pady=(6, 14))
         self.head = tk.Label(self, text="Read this out loud", bg=BG, fg=TEXT, font=("Segoe UI", 13))
         self.head.pack(anchor="w")
         tk.Label(self, text=voice.PASSAGE, bg=FIELD, fg=TEXT, font=("Segoe UI", 12), wraplength=440,
@@ -536,6 +577,11 @@ class VoiceSetup(tk.Toplevel):
     def say(self, text, color=DIM):
         self.note.config(text=text, fg=color)
 
+    def pick_mic(self):
+        self.mic.selection_clear()
+        self.app.settings["mic"] = self.names[self.mic.current()]
+        self.save()
+
     def press(self):
         if self.stage == "idle":
             self.start()
@@ -548,18 +594,17 @@ class VoiceSetup(tk.Toplevel):
             return
         self.blocks = blocks = []
         try:
-            self.stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=BLOCK,
-                                         callback=lambda data, *_: blocks.append(data[:, 0].copy()))
-            self.stream.start()
+            self.stream, self.using = open_mic(self.app.settings["mic"], blocks.append)
         except Exception as e:  # noqa: BLE001
             print("microphone:", e)
             self.stop_mic()
             self.say("Can't open the microphone.", RED)
             return
         self.stage = "quiet"
+        self.mic.config(state=tk.DISABLED)
         self.head.config(text="Shh, stay quiet\u2026")
         self.go.config(text="Wait\u2026", state=tk.DISABLED)
-        self.say("Listening to your room.")
+        self.say(f"Listening to your room with {self.using}.")
         self.tick()
 
     def tick(self):
@@ -592,9 +637,13 @@ class VoiceSetup(tk.Toplevel):
         skip = 10                                       # opening a mic often makes a click
         result = voice.measure([volume(b) for b in blocks[skip:self.split]],
                                [volume(b) for b in blocks[self.split:]])
-        if not result:
-            self.end("Your voice wasn't much louder than the room. Move closer to the mic or find "
-                     "a quieter spot, then try again.", RED)
+        if result == "silent":
+            self.end(f"No sound came from {self.using}. It may be muted: check the mute button, and on a "
+                     "headset swing the mic arm down. Or pick another microphone above.", RED)
+            return
+        if result == "noisy":
+            self.end(f"Your voice wasn't much louder than the room on {self.using}. Move closer, "
+                     "or pick another microphone above.", RED)
             return
         self.app.settings["min_level"], self.app.settings["noise_ratio"] = result
         self.save()
@@ -615,6 +664,7 @@ class VoiceSetup(tk.Toplevel):
 
     def end(self, text, color):
         self.stage = "idle"
+        self.mic.config(state="readonly")
         self.head.config(text="Read this out loud")
         self.go.config(text="Try again", state=tk.NORMAL)
         self.say(text, color)
@@ -644,7 +694,7 @@ class DictationStation(tk.Tk):
         self.resizable(False, False)
         icon = os.path.join(APP_DIR, "icon.ico")
         if os.path.exists(icon):
-            self.iconbitmap(icon)
+            self.iconbitmap(default=icon)
         self.head = tk.Label(self, bg=BG, fg=TEXT, font=("Segoe UI", 13))
         self.head.pack(padx=28, pady=(20, 4))
         tk.Label(self, text="Double-tap again to insert the text at your cursor.\nMinimise this window to "
@@ -779,10 +829,7 @@ class DictationStation(tk.Tk):
         session = Session(self.pool, dict(self.settings), lambda text, pending: self.ui.put(
             lambda: self.session is session and self.overlay.set_text(text, pending)))
         try:
-            self.stream = sd.InputStream(
-                samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=BLOCK,
-                callback=lambda data, *_: session.feed(data[:, 0].copy()))
-            self.stream.start()
+            self.stream, _ = open_mic(self.settings["mic"], session.feed)
         except Exception as e:  # noqa: BLE001
             print("microphone:", e)
             session.cancel()
@@ -810,7 +857,7 @@ class DictationStation(tk.Tk):
             if session.cancelled:
                 return
             if not text:
-                note = "Nothing to insert." if session.lines else "I didn't hear anything."
+                note = "Nothing to insert." if session.lines else "I didn't hear anything. Is your mic muted?"
             elif clean:
                 self.ui.put(self.overlay.hide)
                 paste(text)

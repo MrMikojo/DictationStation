@@ -9,6 +9,7 @@ import numpy as np
 PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
 DEFAULTS = {"min_level": 0.012,         # quietest volume that counts as speech
             "noise_ratio": 3.0,         # speech must be this many times louder than the room
+            "mic": "",                  # part of Windows' name for it; empty = the Windows default
             "words": [], "voice_done": False}
 
 PASSAGE = ("Um, hi there. Today I am, uh, planning a quick trip to the coast with some old friends. "
@@ -36,14 +37,20 @@ def parse_words(text: str) -> list[str]:
     return list(dict.fromkeys(w for w in words if w))[:50]
 
 
-def measure(quiet: list[float], reading: list[float]) -> tuple[float, float] | None:
-    """(min_level, noise_ratio) from the volumes of silence and of reading; None if they're too alike."""
+SILENT = 0.0006                         # a mic that never gets louder than this is muted or off
+
+
+def measure(quiet: list[float], reading: list[float]) -> tuple[float, float] | str:
+    """(min_level, noise_ratio) from the volumes of silence and of reading, or "silent" / "noisy"."""
     if not quiet or not reading:
-        return None
-    noise = max(float(np.percentile(quiet, 90)), 1e-5)
+        return "silent"
     talk = float(np.percentile(reading, 75))
-    if talk < max(noise * 2.5, 0.0015):
-        return None
+    if talk < SILENT:
+        return "silent"
+    # The gaps between words count as quiet too, in case the reading started early.
+    noise = max(min(float(np.percentile(quiet, 90)), float(np.percentile(reading, 15))), 1e-5)
+    if talk < noise * 2.5:
+        return "noisy"
     level = min(max((noise * talk) ** 0.5, talk * 0.12), talk * 0.5)
     return round(level, 5), round(min(max((talk / noise) ** 0.5, 1.5), 3.0), 2)
 

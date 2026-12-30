@@ -13,7 +13,7 @@ You need Windows and [Python 3.10 or newer](https://www.python.org/downloads/).
 1. On this page, click **Code**, then **Download ZIP**, and unzip it. Or clone the repo.
 2. Double-click `DictationStation.bat`. The first run installs what it needs into a `.venv` folder here.
 3. Click the round **API** button, pick a provider, paste your key and press **Add**.
-4. Close that window and **Voice Setup** opens: read a short text aloud so it can set the level for your mic and voice, and list any names it should spell right. You can redo it any time.
+4. Close that window and **Voice Setup** opens: pick your mic and read a short text aloud so it can set the level for your voice, and list any names it should spell right. You can redo it any time.
 
 | Provider | Cost | Get a key |
 | --- | --- | --- |
@@ -46,6 +46,7 @@ Need the words themselves? Commands are judged by meaning, so "tell the editor t
 - The text updates when you pause, not word by word. English only for now.
 - Windows doesn't allow pasting into programs running as administrator.
 - Copied text is put back on the clipboard afterwards; copied images and files are not.
+- Nothing heard? The mic may be muted. Many headsets mute when the mic arm is up. Open **Voice setup** to see or change which mic is used.
 
 ## Files
 
