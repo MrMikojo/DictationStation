@@ -37,7 +37,12 @@ jobs:
           Start-Process dist\DictationStation-Setup.exe     # no options: nobody is here to click anything
           $end = (Get-Date).AddSeconds(90)
           while (-not (Get-Process DictationStation -ErrorAction SilentlyContinue)) {
-            if ((Get-Date) -gt $end) { throw "The app didn't open by itself after the install" }
+            if ((Get-Date) -gt $end) {
+              Get-Process | Where-Object MainWindowTitle | Format-Table Name, MainWindowTitle | Out-String
+              Get-ChildItem "$env:TEMP\Setup Log*.txt" | Get-Content -Tail 40
+              Get-Content "$HOME\.dictationstation\app.log" -ErrorAction SilentlyContinue
+              throw "The app didn't open by itself after the install"
+            }
             Start-Sleep 1
           }
           Start-Sleep 5
