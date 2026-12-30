@@ -25,7 +25,7 @@ You need Windows and [Python 3.10 or newer](https://www.python.org/downloads/).
 
 The circle shows the status: grey is no key, green is ready, amber needs a look, red means nothing works.
 
-Keys are stored in Windows Credential Manager, not in a file. You can also set `GROQ_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY`. If you use OpenCode, a link can copy a key you already have there. The mic level, your words and your corrections are saved in `settings.json` on your PC; recordings aren't.
+Keys are stored in Windows Credential Manager, not in a file. You can also set `GROQ_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY`. If you use OpenCode, a link can copy a key you already have there. The mic level, your dictionary and your corrections are saved in `.dictationstation` in your Windows user folder, so they survive updates; recordings aren't.
 
 ## Use
 
@@ -37,6 +37,15 @@ Keys are stored in Windows Credential Manager, not in a file. You can also set `
 Things you can say: "cut that", "scratch that", "delete the last word", "add a comma here", "new line", "new paragraph", "change X to Y", "make this a list", "make that shorter".
 
 Need the words themselves? Commands are judged by meaning, so "tell the editor to cut that scene" is typed as is. To be sure, say "quote" or "literally" first: "he yelled quote cut that".
+
+### Your dictionary
+
+Click **Dictionary** to add:
+
+- **Names and terms** it should spell your way: fill in only *Write*, such as "Kokoro".
+- **Shortcuts**: say one thing, get another. Say "my calendar link" and it writes the real link. The replaced text is filled in on your PC and isn't sent to your provider.
+
+A shortcut works every time you say the phrase, so pick one you wouldn't use in a normal sentence.
 
 ### When it gets one wrong
 
@@ -57,7 +66,7 @@ Click **Fix last result** and type what it should have written. The tool sends y
 | File | What it does |
 | --- | --- |
 | `dictationstation.py` | Shortcut, microphone, windows and paste |
-| `voice.py` | Mic level, your words and your corrections |
+| `voice.py` | Mic level, your dictionary and your corrections |
 | `providers.py` | Providers, speech-to-text, spoken edit commands and key storage |
 
 ## License

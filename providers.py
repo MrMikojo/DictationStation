@@ -19,6 +19,8 @@ import pywintypes
 import requests
 import win32cred
 
+import voice
+
 SAMPLE_RATE = 16000
 CREDENTIAL = "DictationStation/"         # + provider id
 
@@ -224,8 +226,11 @@ class Client:
                             files={"file": ("speech.wav", wav, "audio/wav")})
         return clean_segment(res.get("text") or "")
 
-    def edit(self, raw: str, model: str, words=(), examples=()) -> str:
+    def edit(self, raw: str, model: str, words=(), examples=(), phrases=()) -> str:
         prompt = EDIT_PROMPT
+        if phrases:
+            prompt += ("\n\nThese phrases are shortcuts, not commands. Where they stay in the text, keep them "
+                       "word for word: " + "; ".join(phrases))
         if words:
             prompt += ("\n\nThe speaker's own names and terms. Where the speech clearly means one of these, "
                        "even misheard, spell it exactly like this: " + ", ".join(words))
@@ -251,6 +256,7 @@ class Pool:
     def __init__(self, clients=()):
         self.words = ()                 # names and terms to spell right
         self.spellings = ()             # the same, with how they tend to be misheard
+        self.replacements = ()          # (spoken phrase, text) pairs, filled in here and never sent
         self.examples = ()              # (speech, wanted text) pairs from the user's corrections
         self.clients = {c.provider.id: c for c in clients}
         self._resting: dict = {}
@@ -280,9 +286,9 @@ class Pool:
         Providers limit use per model, so live updates only use each provider's last model
         and leave the best one for the final text.
         """
-        jobs = []
+        jobs, phrases = [], voice.spoken(self.replacements, raw)
         for c in self._in_order():
             models = c.provider.edit_models
             jobs += [((c, m), lambda c=c, m=m: c.edit(
-                raw, m, self.spellings, self.examples)) for m in (models[-1:] if live else models)]
-        return self._first(jobs)
+                raw, m, self.spellings, self.examples, phrases)) for m in (models[-1:] if live else models)]
+        return voice.expand(self.replacements, self._first(jobs))

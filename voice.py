@@ -1,16 +1,20 @@
-"""What the tool learns about you: voice level, words to spell your way, and your corrections."""
+"""What the tool learns about you: voice level, your dictionary and your corrections."""
 import difflib
 import json
 import os
 import re
+from pathlib import Path
 
 import numpy as np
 
-PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
+# In the user's own folder, so a new copy of the app keeps everything.
+PATH = str(Path.home() / ".dictationstation" / "settings.json")
+OLD_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
 DEFAULTS = {"min_level": 0.012,         # quietest volume that counts as speech
             "noise_ratio": 3.0,         # speech must be this many times louder than the room
             "mic": "",                  # part of Windows' name for it; empty = the Windows default
             "words": [], "heard_as": {}, # word -> how it was misheard
+            "replacements": [],         # [what you say, what gets written] pairs
             "corrections": [],          # [speech, wanted text] pairs, newest last
             "voice_done": False}
 
@@ -28,11 +32,15 @@ STEPS = (
     ("Your own words", "Type names or words it should spell right, then read the text.", ""),
 )
 FILLERS = {"um", "uh", "er", "hm", "hmm"}
+MAX_WORDS, MAX_REPLACEMENTS = 50, 200
 MAX_EXAMPLES, MAX_EXAMPLE_CHARS = 12, 3000      # they are sent with every request, so keep them short
 
 
 def load() -> dict:
     try:
+        if not os.path.exists(PATH) and os.path.exists(OLD_PATH):
+            os.makedirs(os.path.dirname(PATH), exist_ok=True)
+            os.replace(OLD_PATH, PATH)
         with open(PATH, encoding="utf-8") as f:
             saved = json.load(f)
         return DEFAULTS | {k: v for k, v in saved.items() if type(v) is type(DEFAULTS.get(k))}
@@ -41,13 +49,15 @@ def load() -> dict:
 
 
 def save(settings: dict):
-    with open(PATH, "w", encoding="utf-8") as f:
+    os.makedirs(os.path.dirname(PATH), exist_ok=True)
+    with open(PATH + ".new", "w", encoding="utf-8") as f:       # a crash can't leave half a file
         json.dump(settings, f, indent=2, ensure_ascii=False)
+    os.replace(PATH + ".new", PATH)
 
 
 def parse_words(text: str) -> list[str]:
     words = (" ".join(re.sub(r"[<>]", "", w).split())[:40] for w in re.split(r"[,\n]", text))
-    return list(dict.fromkeys(w for w in words if w))[:50]
+    return list(dict.fromkeys(w for w in words if w))[:MAX_WORDS]
 
 
 SILENT = 0.0006                         # a mic that never gets louder than this is muted or off
@@ -87,6 +97,60 @@ def misheard(words: list[str], heard: str) -> dict[str, str] | None:
     if len(parts) != len(words) or not all(parts):
         return None
     return {w: p[:40] for w, p in zip(words, parts) if p.lower() != w.lower()}
+
+
+def _phrase(say: str) -> str:
+    """A pattern for a spoken phrase, whatever capitals or commas end up in it."""
+    return r"(?<!\w)" + r"[\s,\-]+".join(re.escape(w) for w in say.split()) + r"(?!\w)"
+
+
+def spoken(replacements, raw: str) -> list[str]:
+    """The phrases with a replacement that occur in this speech."""
+    return [say for say, _ in replacements if re.search(_phrase(say), raw, re.I)]
+
+
+def expand(replacements, text: str) -> str:
+    """Swap each spoken phrase for its text, exactly as the user typed it."""
+    if not replacements:
+        return text
+    pairs = sorted(replacements, key=lambda p: -len(p[0]))
+    pattern = "|".join(f"({_phrase(say)})" for say, _ in pairs)
+
+    def swap(m):
+        write = next(w for (_, w), found in zip(pairs, m.groups()) if found)
+        end = m.group("end")
+        return write if end and write[-1] in ".!?" else write + end
+    return re.sub(f"(?:{pattern})(?P<end>[.!?]?)", swap, text, flags=re.I)
+
+
+def collapse(replacements, text: str) -> str:
+    """The reverse of expand(), so a correction doesn't send the replaced text to the provider."""
+    for say, write in sorted(replacements, key=lambda p: -len(p[1])):
+        text = text.replace(write, say)
+    return text
+
+
+def add_entry(settings: dict, say: str, write: str) -> str | None:
+    """Add to the dictionary: a word to spell right, or a replacement if `say` is given. Returns an error."""
+    say, write = " ".join(say.split()).strip(" .,!?"), write.strip()
+    if not write:
+        return "Fill in what it should write."
+    if not say or say == write:
+        words = parse_words(write)
+        if len(words) != 1 or "," in write or "\n" in write or len(write) > 40:
+            return "One word or name at a time, up to 40 letters."
+        if write not in settings["words"]:
+            if len(settings["words"]) >= MAX_WORDS:
+                return f"The list is full ({MAX_WORDS} words)."
+            settings["words"] = settings["words"] + words
+        return None
+    if len(say) > 80 or len(write) > 4000:
+        return "That's too long."
+    kept = [r for r in settings["replacements"] if r[0].lower() != say.lower()]
+    if len(kept) >= MAX_REPLACEMENTS:
+        return f"The list is full ({MAX_REPLACEMENTS} replacements)."
+    settings["replacements"] = kept + [[say, write]]
+    return None
 
 
 def spellings(settings: dict) -> tuple[str, ...]:

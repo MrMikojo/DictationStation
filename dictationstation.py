@@ -755,6 +755,79 @@ class VoiceSetup(tk.Toplevel):
         self.destroy()
 
 
+class Dictionary(tk.Toplevel):
+    """Words to spell right, and phrases that turn into other text."""
+
+    def __init__(self, app):
+        super().__init__(app, bg=BG, padx=24, pady=18)
+        self.app = app
+        self.title("Dictionary")
+        self.resizable(False, False)
+        tk.Label(self, text="Add to your dictionary", bg=BG, fg=TEXT, font=("Segoe UI", 13)).pack(anchor="w")
+        form = tk.Frame(self, bg=BG)
+        form.pack(fill=tk.X, pady=(10, 0))
+        form.columnconfigure(1, weight=1)
+        self.say_box, self.write_box = field(form, width=42), field(form, width=42)
+        for row, (text, box) in enumerate((("When I say (optional)", self.say_box), ("Write", self.write_box))):
+            tk.Label(form, text=text, bg=BG, fg=TEXT, font=("Segoe UI", 10)).grid(row=row, column=0, sticky="w")
+            box.grid(row=row, column=1, sticky="ew", padx=8, pady=3, ipady=5)
+            box.bind("<Return>", lambda e: self.add())
+        button(form, "Add", self.add, ACCENT).grid(row=1, column=2)
+        self.note = tk.Label(self, bg=BG, fg=DIM, font=("Segoe UI", 9))
+        self.note.pack(anchor="w", pady=(6, 0))
+        self.tell("For a name, fill in only Write. For a shortcut, fill in both.", DIM)
+        tk.Frame(self, bg=FIELD, height=1).pack(fill=tk.X, pady=(8, 10))
+        line = tk.Frame(self, bg=BG)
+        line.pack(fill=tk.BOTH)
+        self.list = tk.Listbox(line, height=9, width=64, bg=FIELD, fg=TEXT, relief=tk.FLAT, highlightthickness=0,
+                               selectbackground=ACCENT, selectforeground=TEXT, activestyle="none",
+                               font=("Segoe UI", 10))
+        bar = ttk.Scrollbar(line, command=self.list.yview)
+        self.list.config(yscrollcommand=bar.set)
+        self.list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        bar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.list.bind("<Delete>", lambda e: self.remove())
+        button(self, "Remove selected", self.remove).pack(anchor="w", pady=(10, 0))
+        self.refresh()
+        self.write_box.focus_set()
+
+    def tell(self, text, color=RED):
+        self.note.config(text=text, fg=color)
+
+    def refresh(self):
+        settings = self.app.settings
+        self.entries = [("words", w) for w in settings["words"]] + [("replacements", r)
+                                                                   for r in settings["replacements"]]
+        self.list.delete(0, tk.END)
+        for kind, entry in self.entries:
+            text = entry if kind == "words" else f"{entry[0]}  \u2192  {' '.join(entry[1].split())}"
+            self.list.insert(tk.END, "  " + (text if len(text) < 75 else text[:74] + "\u2026"))
+
+    def add(self):
+        error = voice.add_entry(self.app.settings, self.say_box.get(), self.write_box.get())
+        if error:
+            self.tell(error)
+            return
+        self.app.save_settings()
+        for box in (self.say_box, self.write_box):
+            box.delete(0, tk.END)
+        self.tell("Added.", DIM)
+        self.refresh()
+        self.list.see(tk.END)
+
+    def remove(self):
+        if not self.list.curselection():
+            self.tell("Pick an entry in the list first.")
+            return
+        kind, entry = self.entries[self.list.curselection()[0]]
+        settings = self.app.settings
+        settings[kind] = [e for e in settings[kind] if e != entry]
+        settings["heard_as"] = {w: h for w, h in settings["heard_as"].items() if w in settings["words"]}
+        self.app.save_settings()
+        self.tell("Removed.", DIM)
+        self.refresh()
+
+
 class FixLast(tk.Toplevel):
     """Shows the last dictation so the user can correct it. Corrections guide later ones."""
 
@@ -785,7 +858,8 @@ class FixLast(tk.Toplevel):
         return box
 
     def learn(self):
-        voice.add_correction(self.app.settings, self.said, self.wanted.get("1.0", "end-1c").strip())
+        wanted = voice.collapse(self.app.settings["replacements"], self.wanted.get("1.0", "end-1c").strip())
+        voice.add_correction(self.app.settings, self.said, wanted)
         self.app.save_settings()
         self.destroy()
 
@@ -822,6 +896,7 @@ class DictationStation(tk.Tk):
         line = tk.Frame(self, bg=BG)
         line.pack(pady=(0, 20))
         button(line, "Voice setup", self.voice_setup).pack(side=tk.LEFT, padx=4)
+        button(line, "Dictionary", self.open_dictionary).pack(side=tk.LEFT, padx=4)
         self.fix = button(line, "Fix last result", self.fix_last)
         self.fix.config(state=tk.DISABLED)
         self.fix.pack(side=tk.LEFT, padx=4)
@@ -843,7 +918,7 @@ class DictationStation(tk.Tk):
         self.pool = Pool()
         self.teach_pool()
         self.last = None                            # (speech, text) of the last dictation, in memory only
-        self.fix_window = None
+        self.fix_window = self.dictionary = None
         self.status: dict = {}                      # provider id -> (colour, note)
         for p in PROVIDERS:
             key = load_key(p)
@@ -912,11 +987,14 @@ class DictationStation(tk.Tk):
         elif self.voice_window and self.voice_window.winfo_exists():
             self.voice_window.lift()
         else:
+            if self.dictionary and self.dictionary.winfo_exists():
+                self.dictionary.destroy()
             self.voice_window = VoiceSetup(self)
 
     def teach_pool(self):
         self.pool.words = tuple(self.settings["words"])
         self.pool.spellings = voice.spellings(self.settings)
+        self.pool.replacements = tuple(self.settings["replacements"])
         self.pool.examples = voice.examples(self.settings)
 
     def save_settings(self):
@@ -925,6 +1003,14 @@ class DictationStation(tk.Tk):
             voice.save(self.settings)
         except OSError as e:
             print("saving settings failed:", e)
+
+    def open_dictionary(self):
+        if self.voice_window and self.voice_window.winfo_exists():
+            self.voice_window.close()               # both edit the word list
+        if self.dictionary and self.dictionary.winfo_exists():
+            self.dictionary.lift()
+        else:
+            self.dictionary = Dictionary(self)
 
     def fix_last(self):
         if self.fix_window and self.fix_window.winfo_exists():
