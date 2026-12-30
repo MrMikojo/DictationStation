@@ -10,12 +10,10 @@ Say *"Email the team on Friday. Cut that. Email the team on Monday add a comma h
 
 ## Setup
 
-You need Windows and [Python 3.10 or newer](https://www.python.org/downloads/).
-
-1. On this page, click **Code**, then **Download ZIP**, and unzip it. Or clone the repo.
-2. Double-click `DictationStation.bat`. The first run installs what it needs into a `.venv` folder here.
+1. **[Download DictationStation for Windows](https://github.com/MrMikojo/DictationStation/releases/latest/download/DictationStation-Setup.exe)** and double-click it. It installs and opens by itself. No Python and no admin rights needed.
+2. Windows may say "Windows protected your PC", because the installer isn't signed with a paid certificate. If you're happy to run it, click **More info**, then **Run anyway**. The code is all here, and [GitHub builds the installer](.github/workflows/installer.yml) from it.
 3. Click the round **API** button, pick a provider, paste your key and press **Add**.
-4. Close that window and **Voice Setup** opens: pick your mic and read four short texts aloud. They set the level for your normal and quiet voice, let you try the commands, and learn names it should spell right. You can skip or redo them.
+4. Close that window and **Voice Setup** opens: pick your mic and read three short texts aloud. They set the level for your normal and quiet voice, and let you try the commands. On the **Extra** page, list people, places and phrases you say often, and the AI writes a text with them for you to read, so it learns how you say them. You can skip or redo any of it.
 
 | Provider | Cost | Get a key |
 | --- | --- | --- |
@@ -31,9 +29,13 @@ The circle shows the status: grey is no key, green is ready, amber needs a look,
 
 Keys are stored in Windows Credential Manager, not in a file. You can also set `GROQ_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY`. If you use OpenCode, a link can copy a key you already have there. The mic level, your dictionary and your corrections are saved in `.dictationstation` in your Windows user folder, so they survive updates; recordings aren't.
 
+To update, download and run the installer again; your settings stay. To uninstall, use Windows **Settings > Apps**. Press **Remove** next to your keys in the app first if you want those gone too.
+
 ### Voice Setup
 
-<img src="docs/voice-setup.png" width="480" alt="Voice Setup, step 1 of 4, with a short text to read aloud">
+<img src="docs/voice-setup.png" width="480" alt="Voice Setup, step 1 of 3, with a short text to read aloud">
+
+<img src="docs/extra.png" width="480" alt="The Extra page, with lists of people and places">
 
 ## Use
 
@@ -66,10 +68,11 @@ Click **Fix last result** and type what it should have written. The tool sends y
 ## Good to know
 
 - **Your speech and text are sent to the providers you connect.** Don't dictate passwords or secrets, and check each provider's data terms, especially on free plans.
-- Providers have usage limits and may charge you, depending on your plan. Each pause uses one speech request.
-- If no provider can transcribe and `openai-whisper` is installed (`.venv\Scripts\pip install openai-whisper`), local Whisper takes over. If the clean-up fails, your raw words are put on the clipboard.
-- A moving wave shows it hears you until the first words appear. It lights up when it picks up speech.
+- Providers have usage limits and may charge you, depending on your plan. A dictation uses about one speech request per 5 to 10 seconds. When few are left, the app switches to saving mode: it sends longer pieces, so the text shows up later. For heavy use, add a second provider or a paid plan.
+- If the clean-up fails, your raw words are put on the clipboard.
+- A moving wave shows it hears you. Once there is text, a slim one stays below it.
 - The text updates when you pause, not word by word. English only for now.
+- Forgot to click a text box first? The text waits at the top of the screen. Click where you want it, or press Esc to discard it. After a minute it goes to the clipboard.
 - Windows doesn't allow pasting into programs running as administrator.
 - Copied text is put back on the clipboard afterwards; copied images and files are not.
 - Nothing heard? The mic may be muted. Many headsets mute when the mic arm is up. Open **Voice setup** to see or change which mic is used.
@@ -81,6 +84,14 @@ Click **Fix last result** and type what it should have written. The tool sends y
 | `dictationstation.py` | Shortcut, microphone, windows and paste |
 | `voice.py` | Mic level, your dictionary and your corrections |
 | `providers.py` | Providers, speech-to-text, spoken edit commands and key storage |
+| `focus.py` | Tells whether a text box is selected |
+| `installer.iss`, `.github/workflows/installer.yml` | Build and test the installer |
+
+## Run from source
+
+Install [Python 3.10 or newer](https://www.python.org/downloads/), get the code with **Code > Download ZIP**, and double-click `DictationStation.bat`. The first run installs what it needs into a `.venv` folder.
+
+If no provider can transcribe and `openai-whisper` is installed (`.venv\Scripts\pip install openai-whisper`), local Whisper takes over. The downloaded app doesn't include this.
 
 ## License
 
