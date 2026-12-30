@@ -13,7 +13,7 @@ You need Windows and [Python 3.10 or newer](https://www.python.org/downloads/).
 1. On this page, click **Code**, then **Download ZIP**, and unzip it. Or clone the repo.
 2. Double-click `DictationStation.bat`. The first run installs what it needs into a `.venv` folder here.
 3. Click the round **API** button, pick a provider, paste your key and press **Add**.
-4. Close that window and **Voice Setup** opens: pick your mic and read a short text aloud so it can set the level for your voice, and list any names it should spell right. You can redo it any time.
+4. Close that window and **Voice Setup** opens: pick your mic and read four short texts aloud. They set the level for your normal and quiet voice, let you try the commands, and learn names it should spell right. You can skip or redo them.
 
 | Provider | Cost | Get a key |
 | --- | --- | --- |
@@ -25,7 +25,7 @@ You need Windows and [Python 3.10 or newer](https://www.python.org/downloads/).
 
 The circle shows the status: grey is no key, green is ready, amber needs a look, red means nothing works.
 
-Keys are stored in Windows Credential Manager, not in a file. You can also set `GROQ_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY`. If you use OpenCode, a link can copy a key you already have there. Voice Setup saves the mic level and your word list in `settings.json`; it doesn't save the recording.
+Keys are stored in Windows Credential Manager, not in a file. You can also set `GROQ_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY`. If you use OpenCode, a link can copy a key you already have there. The mic level, your words and your corrections are saved in `settings.json` on your PC; recordings aren't.
 
 ## Use
 
@@ -37,6 +37,10 @@ Keys are stored in Windows Credential Manager, not in a file. You can also set `
 Things you can say: "cut that", "scratch that", "delete the last word", "add a comma here", "new line", "new paragraph", "change X to Y", "make this a list", "make that shorter".
 
 Need the words themselves? Commands are judged by meaning, so "tell the editor to cut that scene" is typed as is. To be sure, say "quote" or "literally" first: "he yelled quote cut that".
+
+### When it gets one wrong
+
+Click **Fix last result** and type what it should have written. The tool sends your last few corrections along as examples, so it learns what you mean as text, as a command, and as thinking out loud. It doesn't retrain the AI model.
 
 ## Good to know
 
@@ -53,7 +57,7 @@ Need the words themselves? Commands are judged by meaning, so "tell the editor t
 | File | What it does |
 | --- | --- |
 | `dictationstation.py` | Shortcut, microphone, windows and paste |
-| `voice.py` | Voice Setup: mic level and word list |
+| `voice.py` | Mic level, your words and your corrections |
 | `providers.py` | Providers, speech-to-text, spoken edit commands and key storage |
 
 ## License

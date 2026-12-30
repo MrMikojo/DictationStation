@@ -35,7 +35,7 @@ SEGMENT_PAUSE_S = 0.6                   # a pause this long sends what was said 
 MAX_SEGMENT_S = 25
 MIN_SPEECH_S = 0.15
 LOCAL_WHISPER = "base.en"               # offline backup, if openai-whisper is installed
-LIVE_EDIT_GAP_S = 3.0                   # at most one live clean-up per this long (rate limits)
+LIVE_EDIT_GAP_S = 5.0                   # at most one live clean-up per this long (rate limits)
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -531,8 +531,8 @@ class KeySetup(tk.Toplevel):
 
 
 class VoiceSetup(tk.Toplevel):
-    """Sets the mic level from two seconds of quiet and a short read-aloud, and keeps the word list."""
-    QUIET_S, MAX_READ_S = 2.0, 45
+    """Four short texts to read. They set the mic level, show how commands work and learn your words."""
+    QUIET_S, MAX_READ_S = 2.0, 60
 
     def __init__(self, app):
         super().__init__(app, bg=BG, padx=24, pady=18)
@@ -542,37 +542,71 @@ class VoiceSetup(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.stage, self.stream = "idle", None          # idle, quiet, reading, checking
         self.blocks: list = []
-        tk.Label(self, text="Microphone", bg=BG, fg=TEXT, font=("Segoe UI", 10)).pack(anchor="w")
+        self.quiet: list = []                           # volumes of the silent room, from step 1
+        self.step = 0
         mics, default = find_mics(refresh=app.stream is None)
         self.names = ["", *mics]
         self.mic = ttk.Combobox(self, state="readonly", font=("Segoe UI", 10),
                                 values=[f"Windows default: {default or 'none'}", *mics])
         self.mic.current(self.names.index(app.settings["mic"]) if app.settings["mic"] in mics else 0)
         self.mic.bind("<<ComboboxSelected>>", lambda e: self.pick_mic())
-        self.mic.pack(fill=tk.X, pady=(6, 14))
-        self.head = tk.Label(self, text="Read this out loud", bg=BG, fg=TEXT, font=("Segoe UI", 13))
+        self.mic.pack(fill=tk.X, pady=(0, 14))
+        self.count = tk.Label(self, bg=BG, fg=DIM, font=("Segoe UI", 9))
+        self.count.pack(anchor="w")
+        self.head = tk.Label(self, bg=BG, fg=TEXT, font=("Segoe UI", 13))
         self.head.pack(anchor="w")
-        tk.Label(self, text=voice.PASSAGE, bg=FIELD, fg=TEXT, font=("Segoe UI", 12), wraplength=440,
-                 justify=tk.LEFT, padx=14, pady=12).pack(fill=tk.X, pady=(10, 8))
+        self.typed = tk.StringVar(value=", ".join(app.settings["words"]))
+        self.words = field(self, textvariable=self.typed)
+        self.typed.trace_add("write", lambda *_: self.show_text())
+        self.text = tk.Label(self, bg=FIELD, fg=TEXT, font=("Segoe UI", 12), wraplength=440, width=48,
+                             justify=tk.LEFT, anchor="nw", padx=14, pady=12)
+        self.text.pack(fill=tk.X, pady=(10, 8))
         self.meter = tk.Canvas(self, height=6, bg=FIELD, highlightthickness=0)
         self.meter.pack(fill=tk.X)
         self.bar = self.meter.create_rectangle(0, 0, 0, 6, width=0, fill=ACCENT)
         self.note = tk.Label(self, bg=BG, fg=DIM, font=("Segoe UI", 9), wraplength=460, justify=tk.LEFT)
-        self.note.pack(anchor="w", pady=(8, 8))
-        self.go = button(self, "Start", self.press, ACCENT)
-        self.go.pack(anchor="w")
-        tk.Frame(self, bg=FIELD, height=1).pack(fill=tk.X, pady=14)
-        tk.Label(self, text="Names or words to spell right, separated by commas", bg=BG, fg=TEXT,
-                 font=("Segoe UI", 10)).pack(anchor="w")
+        self.note.pack(anchor="w", pady=8)
         line = tk.Frame(self, bg=BG)
-        line.pack(fill=tk.X, pady=(6, 0))
-        self.words = field(line, width=40)
-        self.words.insert(0, ", ".join(app.settings["words"]))
-        self.words.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=5, padx=(0, 8))
-        self.words.bind("<Return>", lambda e: self.close())
-        button(line, "Save", self.close).pack(side=tk.LEFT)
-        self.say("Press Start and stay quiet for two seconds, then read in your normal voice. "
-                 "The recording goes to your provider for a check and isn't saved here.")
+        line.pack(fill=tk.X)
+        self.go = button(line, "Start", self.press, ACCENT)
+        self.go.pack(side=tk.LEFT)
+        self.next = button(line, "Skip", self.advance)
+        self.next.pack(side=tk.LEFT, padx=8)
+        self.show_step()
+
+    @property
+    def last(self):
+        return self.step == len(voice.STEPS) - 1
+
+    def passage(self):
+        return voice.words_passage(voice.parse_words(self.typed.get())) if self.last else voice.STEPS[self.step][2]
+
+    def show_text(self):
+        self.text.config(text=self.passage() or "Your words will show up here.")
+
+    def show_step(self):
+        title, how, _ = voice.STEPS[self.step]
+        self.count.config(text=f"Step {self.step + 1} of {len(voice.STEPS)}")
+        self.head.config(text=title)
+        if self.last:
+            self.words.pack(fill=tk.X, pady=(10, 0), ipady=5, before=self.text)
+            self.words.focus_set()
+            how += " Separate them with commas."
+        self.show_text()
+        self.go.config(text="Start", state=tk.NORMAL)
+        self.next.config(text="Finish" if self.last else "Skip")
+        if self.step == 0:
+            how += " Recordings go to your provider to be checked and aren't saved here."
+        self.say(how)
+
+    def advance(self):
+        if self.stage != "idle":
+            return
+        if self.last:
+            self.close()
+        else:
+            self.step += 1
+            self.show_step()
 
     def say(self, text, color=DIM):
         self.note.config(text=text, fg=color)
@@ -580,6 +614,7 @@ class VoiceSetup(tk.Toplevel):
     def pick_mic(self):
         self.mic.selection_clear()
         self.app.settings["mic"] = self.names[self.mic.current()]
+        self.quiet = []
         self.save()
 
     def press(self):
@@ -592,6 +627,10 @@ class VoiceSetup(tk.Toplevel):
         if self.app.phase != "idle":
             self.say("Finish your dictation first.", RED)
             return
+        if not self.passage():
+            self.say("Type at least one word first, or press Finish.", RED)
+            return
+        self.save()
         self.blocks = blocks = []
         try:
             self.stream, self.using = open_mic(self.app.settings["mic"], blocks.append)
@@ -600,12 +639,22 @@ class VoiceSetup(tk.Toplevel):
             self.stop_mic()
             self.say("Can't open the microphone.", RED)
             return
-        self.stage = "quiet"
         self.mic.config(state=tk.DISABLED)
-        self.head.config(text="Shh, stay quiet\u2026")
-        self.go.config(text="Wait\u2026", state=tk.DISABLED)
-        self.say(f"Listening to your room with {self.using}.")
+        self.words.config(state=tk.DISABLED)
+        self.next.config(state=tk.DISABLED)
+        self.split = 10                                 # opening a mic often makes a click
+        if self.step == 0:
+            self.stage = "quiet"
+            self.go.config(text="Wait\u2026", state=tk.DISABLED)
+            self.say(f"Shh, stay quiet\u2026 Listening to your room with {self.using}.")
+        else:
+            self.read()
         self.tick()
+
+    def read(self):
+        self.stage = "reading"
+        self.go.config(text="Done", state=tk.NORMAL)
+        self.say("Read it out loud now, then press Done.", TEXT)
 
     def tick(self):
         if self.stage not in ("quiet", "reading"):
@@ -614,10 +663,9 @@ class VoiceSetup(tk.Toplevel):
         level = volume(self.blocks[-1]) if self.blocks else 0.0
         self.meter.coords(self.bar, 0, 0, self.meter.winfo_width() * min(1.0, (level / 0.15) ** 0.5), 6)
         if self.stage == "quiet" and seconds >= self.QUIET_S:
-            self.stage, self.split = "reading", len(self.blocks)
-            self.head.config(text="Now read this out loud")
-            self.go.config(text="Done", state=tk.NORMAL)
-            self.say("Press Done when you finish.")
+            self.split = len(self.blocks)
+            self.quiet = [volume(b) for b in self.blocks[10:self.split]]
+            self.read()
         elif self.stage == "reading" and seconds >= self.MAX_READ_S:
             self.finish()
             return
@@ -633,55 +681,117 @@ class VoiceSetup(tk.Toplevel):
         self.stage = "checking"
         self.meter.coords(self.bar, 0, 0, 0, 6)
         self.go.config(text="Checking\u2026", state=tk.DISABLED)
-        blocks, self.blocks = self.blocks, []
-        skip = 10                                       # opening a mic often makes a click
-        result = voice.measure([volume(b) for b in blocks[skip:self.split]],
-                               [volume(b) for b in blocks[self.split:]])
+        blocks, self.blocks = self.blocks[self.split:], []
+        levels = [volume(b) for b in blocks]
+        result = voice.measure(self.quiet or levels, levels)
         if result == "silent":
             self.end(f"No sound came from {self.using}. It may be muted: check the mute button, and on a "
                      "headset swing the mic arm down. Or pick another microphone above.", RED)
             return
         if result == "noisy":
-            self.end(f"Your voice wasn't much louder than the room on {self.using}. Move closer, "
+            self.end("That was too soft to tell apart from the room. Try a little louder." if self.step == 1 else
+                     f"Your voice wasn't much louder than the room on {self.using}. Move closer, "
                      "or pick another microphone above.", RED)
             return
-        self.app.settings["min_level"], self.app.settings["noise_ratio"] = result
+        settings = self.app.settings
+        if self.step == 0:
+            settings["min_level"], settings["noise_ratio"] = result
+        elif self.step == 1:                            # only ever makes it more sensitive
+            settings["min_level"] = min(settings["min_level"], result[0])
+            settings["noise_ratio"] = min(settings["noise_ratio"], result[1])
         self.save()
-        audio = np.concatenate(blocks[self.split:])
+        audio, step, passage, words = np.concatenate(blocks), self.step, self.passage(), list(settings["words"])
 
         def work():
             try:
-                score = voice.match(self.app.pool.transcribe(audio))
-                if score >= 0.85:
-                    text, color = f"All set. It understood {score:.0%} of the words.", GREEN
-                else:
-                    text, color = (f"Mic level set, but it only understood {score:.0%} of the words. "
-                                   "Try again closer to the mic, reading the whole text."), RED
+                outcome = self.check(step, passage, words, self.app.pool.transcribe(audio))
             except DictationError as e:
-                text, color = f"Mic level set. Couldn't check the words: {e}", RED
-            self.app.ui.put(lambda: self.winfo_exists() and self.end(text, color))
+                outcome = f"Couldn't check the words: {e}", RED
+            self.app.ui.put(lambda: self.winfo_exists() and self.end(*outcome))
         threading.Thread(target=work, daemon=True).start()
 
-    def end(self, text, color):
+    def check(self, step, passage, words, heard):
+        """(message, colour, misheard words) for what the provider heard. Runs in the background."""
+        if step == 2:
+            text = self.app.pool.edit(heard) if heard else ""
+            good = "friday" in text.lower() and not any(w in text.lower() for w in ("tuesday", "cut that", "think", "what else"))
+            if good:
+                return f"It wrote: {text}", GREEN
+            return f"It wrote: {text or 'nothing'}\nThat's not quite right. Try again, a bit slower.", RED
+        if step == 3:
+            wrong = voice.misheard(words, heard)
+            if wrong is None:
+                return "I didn't catch every line. Try again, with a short pause after each one.", RED
+            if wrong:
+                return ("Learned: " + ", ".join(f"\u201c{h}\u201d means {w}" for w, h in wrong.items()) + ".",
+                        GREEN, wrong)
+            return "It got all of your words right.", GREEN, wrong
+        score = voice.match(passage, heard)
+        if score >= 0.85:
+            return f"Got it. It understood {score:.0%} of the words.", GREEN
+        return f"It only understood {score:.0%} of the words. Try again closer to the mic.", RED
+
+    def end(self, text, color, wrong=None):
         self.stage = "idle"
         self.mic.config(state="readonly")
-        self.head.config(text="Read this out loud")
+        self.words.config(state=tk.NORMAL)
         self.go.config(text="Try again", state=tk.NORMAL)
+        self.next.config(text="Finish" if self.last else "Next" if color == GREEN else "Skip", state=tk.NORMAL)
+        if wrong is not None:
+            self.app.settings["heard_as"] = wrong
+            self.save()
         self.say(text, color)
 
     def save(self):
         settings = self.app.settings
-        settings["words"], settings["voice_done"] = voice.parse_words(self.words.get()), True
-        self.app.pool.words = tuple(settings["words"])
-        try:
-            voice.save(settings)
-        except OSError as e:
-            print("saving settings failed:", e)
+        settings["words"], settings["voice_done"] = voice.parse_words(self.typed.get()), True
+        settings["heard_as"] = {w: h for w, h in settings["heard_as"].items() if w in settings["words"]}
+        self.app.save_settings()
 
     def close(self):
         self.stop_mic()
         self.stage = "idle"
         self.save()
+        self.destroy()
+
+
+class FixLast(tk.Toplevel):
+    """Shows the last dictation so the user can correct it. Corrections guide later ones."""
+
+    def __init__(self, app, said, wrote):
+        super().__init__(app, bg=BG, padx=24, pady=18)
+        self.app, self.said = app, said
+        self.title("Fix last result")
+        self.resizable(False, False)
+        tk.Label(self, text="What you said", bg=BG, fg=DIM, font=("Segoe UI", 9)).pack(anchor="w")
+        self.box(said, 4, DIM).config(state=tk.DISABLED)
+        tk.Label(self, text="What it should have written", bg=BG, fg=TEXT, font=("Segoe UI", 13)).pack(anchor="w")
+        self.wanted = self.box(wrote, 5, TEXT)
+        self.wanted.focus_set()
+        tk.Label(self, text="Saved on this PC, and sent to your provider with later dictations as an example.",
+                 bg=BG, fg=DIM, font=("Segoe UI", 9)).pack(anchor="w", pady=(0, 8))
+        line = tk.Frame(self, bg=BG)
+        line.pack(fill=tk.X)
+        button(line, "Learn this", self.learn, ACCENT).pack(side=tk.LEFT)
+        count = len(app.settings["corrections"])
+        if count:
+            button(line, f"Forget all {count}", self.forget).pack(side=tk.RIGHT)
+
+    def box(self, text, height, color):
+        box = tk.Text(self, height=height, width=54, wrap=tk.WORD, bg=FIELD, fg=color, relief=tk.FLAT,
+                      insertbackground=TEXT, font=("Segoe UI", 11), padx=10, pady=8)
+        box.insert("1.0", text)
+        box.pack(fill=tk.X, pady=(6, 12))
+        return box
+
+    def learn(self):
+        voice.add_correction(self.app.settings, self.said, self.wanted.get("1.0", "end-1c").strip())
+        self.app.save_settings()
+        self.destroy()
+
+    def forget(self):
+        self.app.settings["corrections"] = []
+        self.app.save_settings()
         self.destroy()
 
 
@@ -709,7 +819,12 @@ class DictationStation(tk.Tk):
             self.api.bind(event, lambda e: self.setup_key())
         self.api_note = tk.Label(self, bg=BG, fg=DIM, font=("Segoe UI", 9))
         self.api_note.pack(pady=(2, 10))
-        button(self, "Voice setup", self.voice_setup).pack(pady=(0, 20))
+        line = tk.Frame(self, bg=BG)
+        line.pack(pady=(0, 20))
+        button(line, "Voice setup", self.voice_setup).pack(side=tk.LEFT, padx=4)
+        self.fix = button(line, "Fix last result", self.fix_last)
+        self.fix.config(state=tk.DISABLED)
+        self.fix.pack(side=tk.LEFT, padx=4)
         self.overlay = Overlay(self)
         self.ui: queue.Queue = queue.Queue()        # Tk may only be touched from this thread
         self.phase = "idle"                         # idle, recording, finishing
@@ -725,7 +840,10 @@ class DictationStation(tk.Tk):
         self.key_window = None
         self.voice_window = None
         self.settings = voice.load()
-        self.pool = Pool(words=self.settings["words"])
+        self.pool = Pool()
+        self.teach_pool()
+        self.last = None                            # (speech, text) of the last dictation, in memory only
+        self.fix_window = None
         self.status: dict = {}                      # provider id -> (colour, note)
         for p in PROVIDERS:
             key = load_key(p)
@@ -796,6 +914,27 @@ class DictationStation(tk.Tk):
         else:
             self.voice_window = VoiceSetup(self)
 
+    def teach_pool(self):
+        self.pool.words = tuple(self.settings["words"])
+        self.pool.spellings = voice.spellings(self.settings)
+        self.pool.examples = voice.examples(self.settings)
+
+    def save_settings(self):
+        self.teach_pool()
+        try:
+            voice.save(self.settings)
+        except OSError as e:
+            print("saving settings failed:", e)
+
+    def fix_last(self):
+        if self.fix_window and self.fix_window.winfo_exists():
+            self.fix_window.destroy()
+        self.fix_window = FixLast(self, *self.last)
+
+    def remember(self, said, wrote):
+        self.last = said, wrote
+        self.fix.config(state=tk.NORMAL)
+
     def _pump(self):
         while True:
             try:
@@ -856,6 +995,9 @@ class DictationStation(tk.Tk):
             text, clean = session.finish()
             if session.cancelled:
                 return
+            if clean and session.lines:
+                said = "\n".join(session.lines)
+                self.ui.put(lambda: self.remember(said, text))
             if not text:
                 note = "Nothing to insert." if session.lines else "I didn't hear anything. Is your mic muted?"
             elif clean:
