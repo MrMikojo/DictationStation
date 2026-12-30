@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import traceback
 import webbrowser
 from ctypes import wintypes
 from tkinter import ttk
@@ -1190,7 +1191,7 @@ def self_test():
         app = DictationStation()
         try:
             find_mics(refresh=True)
-        except DictationError:
+        except sd.PortAudioError:
             pass  # a build machine has no microphone
         KeySetup(app)
         Dictionary(app)
