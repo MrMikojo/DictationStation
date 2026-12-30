@@ -32,6 +32,7 @@ import win32clipboard
 import win32con
 
 import voice
+from focus import text_box_selected
 from providers import (PROVIDERS, SAMPLE_RATE, Client, DictationError, Pool, clean_segment, delete_key,
                        load_key, opencode_key, save_key, saved_key)
 
@@ -40,6 +41,7 @@ SEGMENT_PAUSE_S = 0.6                   # a pause this long sends what was said 
 MAX_SEGMENT_S = 25
 MIN_SPEECH_S = 0.15
 LOCAL_WHISPER = "base.en"               # offline backup, if openai-whisper is installed
+CLICK_WAIT_S = 60                       # how long to wait for a click if no text box was selected
 LIVE_EDIT_GAP_S = 5.0                   # at most one live clean-up per this long (rate limits)
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -424,9 +426,9 @@ class Overlay(tk.Toplevel):
         style = user32.GetWindowLongW(hwnd, -20)
         user32.SetWindowLongW(hwnd, -20, style | 0x08000000 | 0x80)     # no-activate, not in Alt+Tab
 
-    def show(self):
-        x = (self.winfo_screenwidth() - self.W) // 2
-        self.geometry(f"{self.W}x{self.H}+{x}+{self.winfo_screenheight() - self.H - 90}")
+    def show(self, top=False):
+        x, y = (self.winfo_screenwidth() - self.W) // 2, 40 if top else self.winfo_screenheight() - self.H - 90
+        self.geometry(f"{self.W}x{self.H}+{x}+{y}")
 
     def hide(self):
         self.geometry(f"{self.W}x{self.H}+-9000+-9000")     # moving it avoids focus changes
@@ -1133,7 +1135,8 @@ class DictationStation(tk.Tk):
         self.fix.pack(side=tk.LEFT, padx=4)
         self.overlay = Overlay(self)
         self.ui: queue.Queue = queue.Queue()        # Tk may only be touched from this thread
-        self.phase = "idle"                         # idle, recording, finishing
+        self.phase = "idle"                         # idle, recording, finishing, waiting (for a click)
+        self.insert_now = False
         self.session = self.stream = None
         self.hide_job = None
         self.keys = Hotkeys(lambda: self.ui.put(self.toggle), lambda: self.ui.put(self.cancel),
@@ -1269,6 +1272,8 @@ class DictationStation(tk.Tk):
             self.start()
         elif self.phase == "recording":
             self.finish()
+        elif self.phase == "waiting":
+            self.insert_now = True
 
     def start(self):
         if self.hide_job:
@@ -1282,6 +1287,8 @@ class DictationStation(tk.Tk):
         self.overlay.set_status("Starting\u2026", DIM)
         self.overlay.show()
         self.update_idletasks()
+        # Browsers only start telling what is selected after being asked once
+        threading.Thread(target=text_box_selected, daemon=True).start()
         session = Session(self.pool, dict(self.settings), lambda text, pending: self.ui.put(
             lambda: self.session is session and self.overlay.set_text(text, pending)))
         try:
@@ -1331,8 +1338,7 @@ class DictationStation(tk.Tk):
             if not text:
                 note = "Nothing to insert." if session.lines else "I didn't hear anything. Is your mic muted?"
             elif clean:
-                self.ui.put(self.overlay.hide)
-                paste(text)
+                note = self._insert(session, text)
             else:
                 write_clipboard(text)
                 note = "Clean-up failed. Your raw words are on the clipboard."
@@ -1340,6 +1346,46 @@ class DictationStation(tk.Tk):
             print("dictation failed:", repr(e))
             note = str(e) if isinstance(e, DictationError) else "Something went wrong. See app.log in the .dictationstation folder."
         self.ui.put(lambda: self._end(session, note))
+
+    def _insert(self, session, text):
+        """Paste, but if no text box is selected, wait until the user clicks one. Returns a problem to show."""
+        if text_box_selected() is False:
+            time.sleep(0.2)                         # it may have been changing just then
+            if text_box_selected() is False and not self._wait_for_click(session, text):
+                if session.cancelled:
+                    return None
+                write_clipboard(text)
+                return "No text box was clicked. Your text is on the clipboard."
+        self.ui.put(self.overlay.hide)
+        paste(text)
+        return None
+
+    def _wait_for_click(self, session, text) -> bool:
+        """True once a text box was clicked or the shortcut was used. Other clicks are ignored."""
+        def show():
+            if self.session is session:
+                self.insert_now, self.phase = False, "waiting"
+                self.overlay.set_text(text)
+                self.overlay.set_status("Click where you want the text")
+                self.overlay.show(top=True)
+        self.ui.put(show)
+        button = 2 if user32.GetSystemMetrics(23) else 1        # the main one, also when they are swapped
+        end, was_down = time.monotonic() + CLICK_WAIT_S, False
+        while time.monotonic() < end and not session.cancelled:
+            if self.phase == "waiting" and self.insert_now:
+                return True
+            down = bool(user32.GetAsyncKeyState(button) & 0x8000)
+            if was_down and not down:
+                for _ in range(4):                  # give the app a moment to select the box
+                    time.sleep(0.12)
+                    selected = text_box_selected()
+                    if selected or session.cancelled:
+                        break
+                if selected is not False and not session.cancelled:
+                    return True
+            was_down = down
+            time.sleep(0.01)
+        return False
 
     def _end(self, session, note):
         if self.session is not session:
@@ -1380,6 +1426,7 @@ def self_test():
         KeySetup(app)
         Dictionary(app)
         app.update()
+        text_box_selected()
         code = 0
     except Exception:
         traceback.print_exc()
