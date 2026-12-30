@@ -34,7 +34,7 @@ class Provider:
     key_page: str
     env: str
     speech: str                 # "whisper", "gpt" (both: transcription API) or "chat" (audio in a message)
-    speech_model: str
+    speech_models: tuple        # preferred first; providers limit use per model
     edit_models: tuple          # best first
     extra: dict = field(default_factory=dict)       # extra settings for edits
 
@@ -43,15 +43,15 @@ class Provider:
 PROVIDERS = (
     Provider("groq", "Groq", "Groq (free plan, fastest)", "https://api.groq.com/openai/v1",
              "https://console.groq.com/keys", "GROQ_API_KEY", "whisper",
-             "whisper-large-v3-turbo", ("openai/gpt-oss-120b", "openai/gpt-oss-20b"),
+             ("whisper-large-v3-turbo", "whisper-large-v3"), ("openai/gpt-oss-120b", "openai/gpt-oss-20b"),
              {"reasoning_effort": "low"}),
     Provider("openai", "OpenAI", "OpenAI (paid)", "https://api.openai.com/v1",
              "https://platform.openai.com/api-keys", "OPENAI_API_KEY", "gpt",
-             "gpt-transcribe", ("gpt-5.4-mini",), {"reasoning_effort": "none"}),
+             ("gpt-transcribe",), ("gpt-5.4-mini",), {"reasoning_effort": "none"}),
     Provider("google", "Gemini", "Gemini (free plan)",
              "https://generativelanguage.googleapis.com/v1beta/openai",
              "https://aistudio.google.com/apikey", "GEMINI_API_KEY", "chat",
-             "gemini-3.5-flash-lite", ("gemini-3.5-flash-lite",)),
+             ("gemini-3.5-flash-lite",), ("gemini-3.5-flash-lite",)),
 )
 
 EDIT_PROMPT = """You are the text engine of a dictation tool. You get the raw speech of one dictation inside <speech> tags, one line per pause. It mixes words to be written with spoken editing commands. Work out the text the speaker wants on the page and output only that text.
@@ -114,6 +114,12 @@ class DictationError(Exception):
 
 class KeyRejected(DictationError):
     pass
+
+
+class LimitReached(DictationError):
+    def __init__(self, text, wait):
+        super().__init__(text)
+        self.wait = wait                # seconds until it's worth trying again
 
 
 def saved_key(provider: Provider) -> str | None:
@@ -188,6 +194,7 @@ class Client:
         self.provider = provider
         self._session = requests.Session()
         self._session.headers["Authorization"] = f"Bearer {key}"
+        self.speech_left: dict = {}     # model -> requests left, for providers that tell
 
     def _request(self, method: str, path: str, timeout: float, **kw) -> dict:
         name = self.provider.name
@@ -196,12 +203,18 @@ class Client:
         except requests.RequestException as e:
             raise DictationError(f"Can't reach {name}.") from e
         # Gemini answers 400 to a bad key; the key check sends nothing else that could be wrong.
+        if path == "/audio/transcriptions" and (left := r.headers.get("x-ratelimit-remaining-requests", "")).isdigit():
+            self.speech_left[kw["data"]["model"]] = int(left)
         if r.status_code in (401, 403) or (method == "GET" and r.status_code == 400):
             raise KeyRejected(f"{name} rejected this key.")
         if r.status_code == 402:
             raise DictationError(f"Your {name} account is out of credit.")
         if r.status_code == 429:
-            raise DictationError(f"{name}'s usage limit was reached.")
+            try:
+                wait = float(r.headers.get("retry-after", 60))
+            except ValueError:
+                wait = 60
+            raise LimitReached(f"{name}'s usage limit was reached.", wait)
         if not r.ok:
             raise DictationError(f"{name} returned error {r.status_code}.")
         try:
@@ -224,8 +237,8 @@ class Client:
             raise DictationError(f"{self.provider.name} sent back an incomplete answer.")
         return "" if text == "[EMPTY]" else text
 
-    def transcribe(self, audio: np.ndarray, context: str = "", words=()) -> str:
-        wav, model = to_wav(audio), self.provider.speech_model
+    def transcribe(self, audio: np.ndarray, model: str, context: str = "", words=()) -> str:
+        wav = to_wav(audio)
         while len(", ".join(words)) > 400:                  # speech models only take a short hint
             words = words[:-1]
         names = f"Names and terms: {', '.join(words)}." if words else ""
@@ -278,6 +291,7 @@ class Client:
 
 class Pool:
     """All connected providers. If one fails, the next takes over."""
+    LOW = 40                    # speech requests; below this, use fewer of them
     REST_S = 60                 # leave a failing model alone for this long
 
     def __init__(self, clients=()):
@@ -299,13 +313,18 @@ class Pool:
             try:
                 return run()
             except DictationError as e:
-                self._resting[name] = time.monotonic() + self.REST_S
+                self._resting[name] = time.monotonic() + max(self.REST_S, getattr(e, "wait", 0))
                 error = e
         raise error
 
     def transcribe(self, audio: np.ndarray, context: str = "") -> str:
-        return self._first([((c, "speech"), lambda c=c: c.transcribe(audio, context, self.words))
-                            for c in self._in_order()])
+        return self._first([((c, "speech", m), lambda c=c, m=m: c.transcribe(audio, m, context, self.words))
+                            for c in self._in_order() for m in c.provider.speech_models])
+
+    def speech_low(self) -> bool:
+        """Whether speech requests are nearly used up. Providers that don't tell count as fine."""
+        left = [c.speech_left.get(m) for c in self._in_order() for m in c.provider.speech_models]
+        return bool(left) and None not in left and sum(left) < self.LOW
 
     def practice(self, picked: dict) -> str:
         """A short text to read out loud that uses all of these words."""

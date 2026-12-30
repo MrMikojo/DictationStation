@@ -37,7 +37,9 @@ from providers import (PROVIDERS, SAMPLE_RATE, Client, DictationError, Pool, cle
                        load_key, opencode_key, save_key, saved_key)
 
 BLOCK = SAMPLE_RATE * 30 // 1000        # 30 ms of audio
-SEGMENT_PAUSE_S = 0.6                   # a pause this long sends what was said so far
+SEGMENT_PAUSE_S = 0.6                   # a pause this long sends what was said so far, if that is
+SEGMENT_MIN_S = 5.0                     # at least this much: every piece costs a request
+LONG_PAUSE_S = 1.3                      # after this pause, shorter pieces are sent too
 MAX_SEGMENT_S = 25
 MIN_SPEECH_S = 0.15
 LOCAL_WHISPER = "base.en"               # offline backup, if openai-whisper is installed
@@ -242,6 +244,9 @@ class Session:
         self.pool, self.settings, self.on_text = pool, settings, on_text
         self.cancelled = False
         self.lines: list[str] = []
+        self.missed: dict = {}                  # line number -> audio no provider could transcribe
+        self.problem = ""
+        self.saving = pool.speech_low()         # few requests left: only send long pieces
         self.edited, self.edited_lines = "", 0
         self._block_q: queue.Queue = queue.Queue()
         self._segments: queue.Queue = queue.Queue()
@@ -267,7 +272,16 @@ class Session:
         self._done = True
         self._changed.set()
         self._workers[2].join()
-        if self.cancelled or not self.lines:
+        for i, audio in list(self.missed.items()):      # it may have been a hiccup
+            if self.cancelled:
+                break
+            try:
+                self.lines[i] = self.pool.transcribe(audio)
+                del self.missed[i]
+            except DictationError as e:
+                self.problem = str(e)
+        self.lines = [x for x in self.lines if x]
+        if self.cancelled or not self.lines or len(self.missed) == len(self.lines):
             return "", True
         try:
             self._edit()                    # the live text came from a smaller model
@@ -292,7 +306,8 @@ class Session:
             quiet_s = 0.0 if loud else quiet_s + block_s
             if speech_s == 0:
                 buf = buf[-12:]                     # keep a little lead-in before the first word
-            elif quiet_s >= SEGMENT_PAUSE_S or len(buf) * block_s >= MAX_SEGMENT_S:
+            elif len(buf) * block_s >= MAX_SEGMENT_S or not self.saving and (
+                    quiet_s >= LONG_PAUSE_S or quiet_s >= SEGMENT_PAUSE_S and len(buf) * block_s >= SEGMENT_MIN_S):
                 self._send(buf, speech_s)
                 buf, speech_s, quiet_s = [], 0.0, 0.0
         self._send(buf, speech_s)
@@ -314,7 +329,8 @@ class Session:
                     text = transcribe_offline(audio)
                 except Exception as e2:  # noqa: BLE001
                     print("local Whisper failed:", e2)
-                    text = "[missed speech]"
+                    text, self.problem = "[missed speech]", str(e)
+                    self.missed[len(self.lines)] = audio
             if text:
                 self.lines.append(text)
                 self._show()
@@ -410,8 +426,8 @@ class Overlay(tk.Toplevel):
         self.dot.pack(side=tk.LEFT)
         self.status = tk.Label(top, bg=BG, fg=TEXT, font=("Segoe UI", 10))
         self.status.pack(side=tk.LEFT, padx=6)
-        tk.Label(top, text="double-tap right Alt: insert   Esc: discard", bg=BG, fg=DIM,
-                 font=("Segoe UI", 9)).pack(side=tk.RIGHT)
+        self.hint = tk.Label(top, bg=BG, fg=DIM, font=("Segoe UI", 9))
+        self.hint.pack(side=tk.RIGHT)
         self.body = tk.Text(self, bg=BG, fg=TEXT, relief=tk.FLAT, wrap=tk.WORD, font=("Segoe UI", 12),
                             highlightthickness=0, padx=16, pady=2, state=tk.DISABLED, takefocus=0)
         self.body.tag_configure("pending", foreground=DIM)
@@ -446,6 +462,7 @@ class Overlay(tk.Toplevel):
 
     def set_status(self, text, color=ACCENT):
         self.status.config(text=text)
+        self.hint.config(text="" if color == RED else "double-tap right Alt: insert   Esc: discard")
         self.dot.config(fg=color)
 
     def set_text(self, text, pending=""):
@@ -1305,7 +1322,7 @@ class DictationStation(tk.Tk):
             self.message("Can't open the microphone.")
             return
         self.session, self.phase = session, "recording"
-        self.overlay.set_status("Listening")
+        self.overlay.set_status("Listening (saving mode)" if session.saving else "Listening")
         self.overlay.listen()
         self._animate(session, sound)
 
@@ -1332,13 +1349,17 @@ class DictationStation(tk.Tk):
             text, clean = session.finish()
             if session.cancelled:
                 return
-            if clean and session.lines:
+            if clean and session.lines and not session.missed:
                 said = "\n".join(session.lines)
                 self.ui.put(lambda: self.remember(said, text))
-            if not text:
+            if not text and session.missed:
+                note = f"Your speech couldn't be read. {session.problem}"
+            elif not text:
                 note = "Nothing to insert." if session.lines else "I didn't hear anything. Is your mic muted?"
             elif clean:
                 note = self._insert(session, text)
+                if session.missed and not session.cancelled:
+                    note = note or f"Some speech was missed. {session.problem}"
             else:
                 write_clipboard(text)
                 note = "Clean-up failed. Your raw words are on the clipboard."
@@ -1403,10 +1424,15 @@ class DictationStation(tk.Tk):
         self.overlay.hide()
 
     def message(self, text):
+        """The first sentence goes on top, the rest below it."""
+        head, _, rest = text.partition(". ")
+        if "usage limit" in rest and len(self.pool.clients) == 1:
+            rest += " Click the API circle to add a second provider, or try again later."
         self.overlay.listen(False)
-        self.overlay.set_status(text, RED)
+        self.overlay.set_text(rest)
+        self.overlay.set_status(head.rstrip("."), RED)
         self.overlay.show()
-        self.hide_job = self.after(3500, self.overlay.hide)
+        self.hide_job = self.after(8000 if rest else 3500, self.overlay.hide)
 
     def close(self):
         self._stop_mic()
