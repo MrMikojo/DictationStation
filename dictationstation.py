@@ -336,7 +336,11 @@ class Session:
 
     def _edit(self, live=False):
         n = len(self.lines)
-        self.edited = self.pool.edit("\n".join(self.lines[:n]), live)
+        raw = "\n".join(self.lines[:n])
+        text = self.pool.edit(raw, live)
+        if live and voice.lost_much(self.edited, text):     # the small model may be wrong; ask the best one
+            text = self.pool.edit(raw)
+        self.edited = text
         self.edited_lines = n
         self._show()
 
@@ -464,6 +468,11 @@ def dark_dropdown(root):
                     bordercolor=FIELD, lightcolor=FIELD, darkcolor=FIELD, padding=6)
     style.map("TCombobox", fieldbackground=[("readonly", FIELD)], foreground=[("readonly", TEXT)],
               selectbackground=[("readonly", FIELD)], selectforeground=[("readonly", TEXT)])
+    style.layout("Vertical.TScrollbar", [("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
+        ("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})]})])        # no arrows
+    style.configure("Vertical.TScrollbar", troughcolor=BG, background=GREY, bordercolor=BG, lightcolor=GREY,
+                    darkcolor=GREY, gripcount=0, width=8, arrowsize=8)
+    style.map("Vertical.TScrollbar", background=[("active", DIM), ("disabled", BG)])
     for option, value in (("background", FIELD), ("foreground", TEXT), ("selectBackground", ACCENT)):
         root.option_add(f"*TCombobox*Listbox.{option}", value)
 
@@ -588,9 +597,133 @@ class KeySetup(tk.Toplevel):
             self.app.voice_setup()              # first time only
 
 
+class WordLists(tk.Frame):
+    """Tick People, Places or Phrases, type an entry, press +. Each one drops into a list with a minus."""
+    MAX_H = 280                                         # scrolls beyond this
+
+    def __init__(self, parent, app, changed, say):
+        super().__init__(parent, bg=BG)
+        tk.Frame(self, bg=BG, width=parent.WIDTH).pack()                  # keeps the window as wide as on other pages
+        self.app, self.changed, self.say = app, changed, say
+        self.view = tk.Canvas(self, bg=BG, highlightthickness=0, width=1, height=1)
+        self.bar = ttk.Scrollbar(self, command=self.view.yview)
+        self.view.config(yscrollcommand=self.bar.set)
+        self.view.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.inner = tk.Frame(self.view, bg=BG)
+        item = self.view.create_window(0, 0, window=self.inner, anchor="nw")
+        self.view.bind("<Configure>", lambda e: self.view.itemconfig(item, width=e.width))
+        self.inner.bind("<Configure>", lambda e: self.fit())
+        self.ticks, self.boxes, self.panels, self.rows = {}, {}, {}, {}
+        for group, words in voice.grouped(app.settings).items():
+            part = tk.Frame(self.inner, bg=BG)
+            part.pack(fill=tk.X)
+            tick = self.ticks[group] = tk.BooleanVar(self, value=bool(words))
+            tk.Checkbutton(part, text=group.capitalize(), variable=tick, command=lambda g=group: self.toggle(g),
+                           bg=BG, fg=TEXT, selectcolor=FIELD, activebackground=BG, activeforeground=TEXT,
+                           disabledforeground=DIM, highlightthickness=0, bd=0, cursor="hand2",
+                           font=("Segoe UI", 11)).pack(anchor="w", pady=3)
+            panel = self.panels[group] = tk.Frame(part, bg=BG)
+            line = tk.Frame(panel, bg=BG)
+            line.pack(fill=tk.X, padx=(22, 4))
+            box = self.boxes[group] = field(line)
+            box.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=5, padx=(0, 8))
+            box.bind("<Return>", lambda e, g=group: self.add(g))
+            button(line, "+", lambda g=group: self.add(g), ACCENT).pack(side=tk.LEFT)
+            self.rows[group] = tk.Frame(panel, bg=BG)
+            self.rows[group].pack(fill=tk.X, padx=(22, 4), pady=(4, 6))
+            self.show(group)
+            if words:
+                panel.pack(fill=tk.X)
+        self.wheel(self.inner)
+
+    def fit(self):
+        height = self.inner.winfo_reqheight()
+        self.view.config(height=min(height, self.MAX_H), scrollregion=(0, 0, 0, height))
+        if height > self.MAX_H:
+            self.bar.pack(side=tk.RIGHT, fill=tk.Y)
+        else:
+            self.bar.pack_forget()
+
+    def wheel(self, widget):
+        for w in (widget, *widget.winfo_children()):
+            if w is not widget:
+                self.wheel(w)
+            w.bind("<MouseWheel>", lambda e: self.view.yview_scroll(-e.delta // 60, "units")
+                   if self.bar.winfo_manager() else None)
+
+    def chosen(self):
+        return [g for g, tick in self.ticks.items() if tick.get()]
+
+    def toggle(self, group):
+        if self.ticks[group].get():
+            self.panels[group].pack(fill=tk.X)
+            self.boxes[group].focus_set()
+            self.reveal(group)
+        else:
+            self.panels[group].pack_forget()
+        self.changed()
+
+    def reveal(self, group):
+        """Scroll so that the end of this list can be seen."""
+        self.update_idletasks()
+        self.fit()
+        self.update_idletasks()
+        part = self.panels[group].master
+        self.view.yview_moveto((part.winfo_y() + part.winfo_reqheight() - self.MAX_H)
+                               / max(1, self.inner.winfo_reqheight()))
+
+    def show(self, group):
+        rows = self.rows[group]
+        for row in rows.winfo_children():
+            row.destroy()
+        for word in voice.grouped(self.app.settings)[group]:
+            row = tk.Frame(rows, bg=BG)
+            row.pack(fill=tk.X)
+            tk.Label(row, text=f"\u2022  {word}", bg=BG, fg=TEXT, font=("Segoe UI", 10)).pack(side=tk.LEFT)
+            tk.Button(row, text="\u2212", command=lambda w=word: self.remove(group, w), bg=BG, fg=TEXT,
+                      activebackground=FIELD, activeforeground=TEXT, relief=tk.FLAT, bd=0, width=3, pady=0,
+                      cursor="hand2", font=("Segoe UI", 10, "bold")).pack(side=tk.RIGHT)
+        if not rows.winfo_children():
+            tk.Frame(rows, bg=BG, height=1).pack()      # an emptied frame keeps its old height without this
+        self.wheel(rows)
+
+    def add(self, group):
+        """Add what is typed in this box. False if it can't be added."""
+        error = voice.add_to_group(self.app.settings, group, self.boxes[group].get())
+        if error:
+            self.say(error, RED)
+            return False
+        self.app.save_settings()
+        self.boxes[group].delete(0, tk.END)
+        for g in self.rows:                             # it may have moved here from another list
+            self.show(g)
+        self.reveal(group)
+        self.changed()
+        return True
+
+    def add_typed(self):
+        """Add whatever was typed without pressing +. False if something can't be added."""
+        return all([self.add(g) for g in self.chosen() if self.boxes[g].get().strip()])
+
+    def remove(self, group, word):
+        voice.remove_word(self.app.settings, word)
+        self.app.save_settings()
+        self.show(group)
+        self.changed()
+
+    def lock(self, on):
+        def walk(widget):
+            for w in widget.winfo_children():
+                if isinstance(w, (tk.Entry, tk.Button, tk.Checkbutton)):
+                    w.config(state=tk.DISABLED if on else tk.NORMAL)
+                walk(w)
+        walk(self.inner)
+
+
 class VoiceSetup(tk.Toplevel):
-    """Four short texts to read. They set the mic level, show how commands work and learn your words."""
+    """Three short texts to read, plus an extra one made from the user's own words."""
     QUIET_S, MAX_READ_S = 2.0, 60
+    WIDTH = 560
 
     def __init__(self, app):
         super().__init__(app, bg=BG, padx=24, pady=18)
@@ -613,9 +746,8 @@ class VoiceSetup(tk.Toplevel):
         self.count.pack(anchor="w")
         self.head = tk.Label(self, bg=BG, fg=TEXT, font=("Segoe UI", 13))
         self.head.pack(anchor="w")
-        self.typed = tk.StringVar(value=", ".join(app.settings["words"]))
-        self.words = field(self, textvariable=self.typed)
-        self.typed.trace_add("write", lambda *_: self.show_text())
+        self.lists = WordLists(self, app, self.forget_text, self.say)      # only on the last page
+        self.picked, self.written = {}, ""
         self.text = tk.Label(self, bg=FIELD, fg=TEXT, font=("Segoe UI", 12), wraplength=440, width=48,
                              justify=tk.LEFT, anchor="nw", padx=14, pady=12)
         self.text.pack(fill=tk.X, pady=(10, 8))
@@ -637,21 +769,61 @@ class VoiceSetup(tk.Toplevel):
         return self.step == len(voice.STEPS) - 1
 
     def passage(self):
-        return voice.words_passage(voice.parse_words(self.typed.get())) if self.last else voice.STEPS[self.step][2]
+        return self.written if self.last else voice.STEPS[self.step][2]
 
     def show_text(self):
-        self.text.config(text=self.passage() or "Your words will show up here.")
+        self.text.config(text=self.passage())
+        if self.passage():
+            self.text.pack(fill=tk.X, pady=(10, 8), before=self.note)
+            self.meter.pack(before=self.note)
+        else:                                           # the last page, before there is a text
+            self.text.pack_forget()
+            self.meter.pack_forget()
+
+    def forget_text(self):
+        """The words changed, so the text no longer fits."""
+        self.written = ""
+        self.show_text()
+        self.go.config(text="Write my text")
+        self.say(voice.STEPS[-1][1])
+
+    def write_text(self):
+        if not self.lists.add_typed():
+            return
+        self.picked = voice.pick(self.app.settings, self.lists.chosen())
+        if not any(self.picked.values()):
+            self.say("Tick one and add at least one entry, or press Finish.", RED)
+            return
+        self.stage = "writing"
+        self.lock()
+        self.go.config(text="Writing\u2026", state=tk.DISABLED)
+
+        def work():
+            try:
+                text, note = self.app.pool.practice(self.picked), "Press Start and read it out loud."
+            except DictationError as e:
+                text, note = "", f"The AI couldn't write one ({e}) Here's a plain one. Press Start and read it out loud."
+            self.app.ui.put(lambda: self.winfo_exists() and show(text, note))
+
+        def show(text, note):
+            self.written = voice.complete(self.picked, text)
+            self.show_text()
+            self.end(note, TEXT, go="Start")
+        threading.Thread(target=work, daemon=True).start()
+
+    def lock(self, on=True):
+        self.mic.config(state=tk.DISABLED if on else "readonly")
+        self.lists.lock(on)
+        self.next.config(state=tk.DISABLED if on else tk.NORMAL)
 
     def show_step(self):
         title, how, _ = voice.STEPS[self.step]
-        self.count.config(text=f"Step {self.step + 1} of {len(voice.STEPS)}")
+        self.count.config(text="Extra (optional)" if self.last else f"Step {self.step + 1} of {len(voice.STEPS) - 1}")
         self.head.config(text=title)
         if self.last:
-            self.words.pack(fill=tk.X, pady=(10, 0), ipady=5, before=self.text)
-            self.words.focus_set()
-            how += " Separate them with commas."
+            self.lists.pack(fill=tk.X, pady=(10, 0), before=self.note)
         self.show_text()
-        self.go.config(text="Start", state=tk.NORMAL)
+        self.go.config(text="Write my text" if self.last else "Start", state=tk.NORMAL)
         self.next.config(text="Finish" if self.last else "Skip")
         if self.step == 0:
             how += " Recordings go to your provider to be checked and aren't saved here."
@@ -677,16 +849,16 @@ class VoiceSetup(tk.Toplevel):
 
     def press(self):
         if self.stage == "idle":
-            self.start()
+            if self.passage():
+                self.start()
+            else:
+                self.write_text()
         elif self.stage == "reading":
             self.finish()
 
     def start(self):
         if self.app.phase != "idle":
             self.say("Finish your dictation first.", RED)
-            return
-        if not self.passage():
-            self.say("Type at least one word first, or press Finish.", RED)
             return
         self.save()
         self.blocks = blocks = []
@@ -697,9 +869,7 @@ class VoiceSetup(tk.Toplevel):
             self.stop_mic()
             self.say("Can't open the microphone.", RED)
             return
-        self.mic.config(state=tk.DISABLED)
-        self.words.config(state=tk.DISABLED)
-        self.next.config(state=tk.DISABLED)
+        self.lock()
         self.split = 10                                 # opening a mic often makes a click
         if self.step == 0:
             self.stage = "quiet"
@@ -758,7 +928,7 @@ class VoiceSetup(tk.Toplevel):
             settings["min_level"] = min(settings["min_level"], result[0])
             settings["noise_ratio"] = min(settings["noise_ratio"], result[1])
         self.save()
-        audio, step, passage, words = np.concatenate(blocks), self.step, self.passage(), list(settings["words"])
+        audio, step, passage, words = np.concatenate(blocks), self.step, self.passage(), [w for g in self.picked.values() for w in g]
 
         def work():
             try:
@@ -777,33 +947,34 @@ class VoiceSetup(tk.Toplevel):
                 return f"It wrote: {text}", GREEN
             return f"It wrote: {text or 'nothing'}\nThat's not quite right. Try again, a bit slower.", RED
         if step == 3:
-            wrong = voice.misheard(words, heard)
-            if wrong is None:
-                return "I didn't catch every line. Try again, with a short pause after each one.", RED
-            if wrong:
-                return ("Learned: " + ", ".join(f"\u201c{h}\u201d means {w}" for w, h in wrong.items()) + ".",
-                        GREEN, wrong)
-            return "It got all of your words right.", GREEN, wrong
+            results = voice.misheard(words, passage, heard)
+            if voice.match(passage, heard) < 0.5 or not results:
+                return "I didn't catch enough of that. Try again, a bit slower.", RED
+            learned = [f"\u201c{h}\u201d means {w}" for w, h in results.items() if h]
+            unsure = [w for w in words if w not in results]
+            said = "Learned: " + ", ".join(learned) + "." if learned else "It got your words right."
+            if unsure:
+                said += f" Not sure about: {', '.join(unsure)}."
+            return said, GREEN, results
         score = voice.match(passage, heard)
         if score >= 0.85:
             return f"Got it. It understood {score:.0%} of the words.", GREEN
         return f"It only understood {score:.0%} of the words. Try again closer to the mic.", RED
 
-    def end(self, text, color, wrong=None):
+    def end(self, text, color, results=None, go="Try again"):
         self.stage = "idle"
-        self.mic.config(state="readonly")
-        self.words.config(state=tk.NORMAL)
-        self.go.config(text="Try again", state=tk.NORMAL)
+        self.lock(False)
+        self.go.config(text=go, state=tk.NORMAL)
         self.next.config(text="Finish" if self.last else "Next" if color == GREEN else "Skip", state=tk.NORMAL)
-        if wrong is not None:
-            self.app.settings["heard_as"] = wrong
+        if results:
+            heard = self.app.settings["heard_as"] | results
+            self.app.settings["heard_as"] = {w: h for w, h in heard.items() if h}
             self.save()
         self.say(text, color)
 
     def save(self):
         settings = self.app.settings
-        settings["words"], settings["voice_done"] = voice.parse_words(self.typed.get()), True
-        settings["heard_as"] = {w: h for w, h in settings["heard_as"].items() if w in settings["words"]}
+        settings["voice_done"] = True
         self.app.save_settings()
 
     def close(self):
@@ -879,8 +1050,10 @@ class Dictionary(tk.Toplevel):
             return
         kind, entry = self.entries[self.list.curselection()[0]]
         settings = self.app.settings
-        settings[kind] = [e for e in settings[kind] if e != entry]
-        settings["heard_as"] = {w: h for w, h in settings["heard_as"].items() if w in settings["words"]}
+        if kind == "words":
+            voice.remove_word(settings, entry)
+        else:
+            settings[kind] = [e for e in settings[kind] if e != entry]
         self.app.save_settings()
         self.tell("Removed.", DIM)
         self.refresh()

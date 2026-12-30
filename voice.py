@@ -2,6 +2,7 @@
 import difflib
 import json
 import os
+import random
 import re
 from pathlib import Path
 
@@ -14,11 +15,12 @@ DEFAULTS = {"min_level": 0.012,         # quietest volume that counts as speech
             "noise_ratio": 3.0,         # speech must be this many times louder than the room
             "mic": "",                  # part of Windows' name for it; empty = the Windows default
             "words": [], "heard_as": {}, # word -> how it was misheard
+            "groups": {},               # word -> its box on the Extra page; words from the Dictionary have none
             "replacements": [],         # [what you say, what gets written] pairs
             "corrections": [],          # [speech, wanted text] pairs, newest last
             "voice_done": False}
 
-# (title, what to do, text). The last step's text is made from the user's own words.
+# (title, what to do, text). The last page is extra: its text is written from the user's own words.
 STEPS = (
     ("Your normal voice", "Stay quiet for two seconds, then read in your normal voice.",
      "Um, hi there. Did you hear about the trip? We are, uh, leaving early on Saturday with some old "
@@ -29,8 +31,10 @@ STEPS = (
     ("Text, commands and thinking out loud", "Read all of it out loud. The parts in [brackets] are commands or thoughts, so they shouldn't be typed.",
      "Let's meet on Tuesday. [Cut that.] Let's meet on Friday after lunch. [Hmm, let me think, what else.] "
      "Please bring your laptop [add a comma here] a charger and some snacks."),
-    ("Your own words", "Type names or words it should spell right, then read the text.", ""),
+    ("People, places and phrases", "Tick what you want to add. Then the AI writes a text with your words for you to read.", ""),
 )
+GROUPS = {"people": "Please ask {}.", "places": "We are going to {}.", "phrases": "I often say {}."}
+PRACTICE = 5                            # how many of each group to read at once
 FILLERS = {"um", "uh", "er", "hm", "hmm"}
 MAX_WORDS, MAX_REPLACEMENTS = 50, 200
 MAX_EXAMPLES, MAX_EXAMPLE_CHARS = 12, 3000      # they are sent with every request, so keep them short
@@ -78,6 +82,13 @@ def measure(quiet: list[float], reading: list[float]) -> tuple[float, float] | s
     return round(level, 5), round(min(max((talk / noise) ** 0.5, 1.5), 3.0), 2)
 
 
+def lost_much(before: str, after: str) -> bool:
+    """Whether an edit removed over a third of the text. Short texts change a lot easily, so they don't count."""
+    old, new = before.lower().split(), after.lower().split()
+    blocks = difflib.SequenceMatcher(None, old, new, autojunk=False).get_matching_blocks()
+    return len(old) >= 8 and sum(b.size for b in blocks) < len(old) * 0.65
+
+
 def match(passage: str, heard: str) -> float:
     """How much of the passage was heard correctly, 0 to 1. Fillers don't count."""
     def words(s):
@@ -87,16 +98,67 @@ def match(passage: str, heard: str) -> float:
     return sum(b.size for b in blocks) / len(want)
 
 
-def words_passage(words: list[str]) -> str:
-    return " ".join(f"Please ask {w}." for w in words)
+def grouped(settings: dict) -> dict[str, list[str]]:
+    """The words of each box on the Extra page."""
+    return {g: [w for w in settings["words"] if settings["groups"].get(w) == g] for g in GROUPS}
 
 
-def misheard(words: list[str], heard: str) -> dict[str, str] | None:
-    """{word: what was heard instead} from reading words_passage(); None if it wasn't all read."""
-    parts = [p.strip(" .,!?;:\n") for p in re.split(r"\bplease,? ask\b", heard, flags=re.I)[1:]]
-    if len(parts) != len(words) or not all(parts):
-        return None
-    return {w: p[:40] for w, p in zip(words, parts) if p.lower() != w.lower()}
+def add_to_group(settings: dict, group: str, text: str) -> str | None:
+    """Add an entry to a list on the Extra page. Returns an error."""
+    word = " ".join(re.sub(r"[<>]", "", text).split()).strip(" .,;")
+    if not word:
+        return "Type something first."
+    if len(word) > 60:
+        return "That's too long. Keep it under 60 letters."
+    if word not in settings["words"]:
+        if len(settings["words"]) >= MAX_WORDS:
+            return f"The list is full ({MAX_WORDS} words)."
+        settings["words"] = settings["words"] + [word]
+    settings["groups"] = settings["groups"] | {word: group}
+    return None
+
+
+def remove_word(settings: dict, word: str):
+    settings["words"] = [w for w in settings["words"] if w != word]
+    for name in ("groups", "heard_as"):
+        settings[name] = {w: x for w, x in settings[name].items() if w != word}
+
+
+def pick(settings: dict, groups) -> dict[str, list[str]]:
+    """A few words of each of these groups to practise with; other ones next time if there are many."""
+    return {g: random.sample(words, min(len(words), PRACTICE))
+            for g, words in grouped(settings).items() if g in groups}
+
+
+def complete(picked: dict[str, list[str]], text: str) -> str:
+    """The text to read, with a plain sentence for every word it left out."""
+    text = " ".join(text.split())
+    missing = [GROUPS[g].format(w) for g, words in picked.items() for w in words if w.lower() not in text.lower()]
+    return " ".join([text, *missing]).strip()
+
+
+def misheard(words: list[str], passage: str, heard: str) -> dict[str, str]:
+    """{word: what was heard in its place, or "" if it was right}. Words it can't place are left out."""
+    want = [m.group().lower() for m in re.finditer(r"\w+", passage)]
+    found = list(re.finditer(r"\w+", heard))
+    got = [m.group().lower() for m in found]
+    same = {}
+    for a, b, size in difflib.SequenceMatcher(None, want, got, autojunk=False).get_matching_blocks():
+        same |= {a + i: b + i for i in range(size)}
+    out = {}
+    for word in words:
+        parts = [w.lower() for w in re.findall(r"\w+", word)]
+        start = next((i for i in range(len(want)) if want[i:i + len(parts)] == parts), None) if parts else None
+        if start is None:
+            continue
+        end = start + len(parts)
+        if all(i in same for i in range(start, end)):
+            out[word] = ""
+        elif (start == 0 or start - 1 in same) and (end == len(want) or end in same):   # its neighbours were heard
+            first, last = same.get(start - 1, -1) + 1, same.get(end, len(got)) - 1
+            if first <= last <= first + len(parts) + 1:
+                out[word] = heard[found[first].start():found[last].end()][:60]
+    return out
 
 
 def _phrase(say: str) -> str:
