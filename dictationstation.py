@@ -544,7 +544,11 @@ class Session:
             self._changed.clear()
             if self._done or self._finishing or self.cancelled:
                 break
-            remaining = LIVE_EDIT_GAP_S - (time.monotonic() - last)
+            with self._lock:
+                line_count = len(self.lines)
+            # Keep short dictations snappy (5s), but ease off live re-edits on long dictations (up to 10s).
+            gap = min(10.0, max(LIVE_EDIT_GAP_S, line_count * 0.8))
+            remaining = gap - (time.monotonic() - last)
             if remaining > 0 and self._stop_event.wait(remaining):
                 break
             with self._lock:
