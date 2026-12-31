@@ -72,9 +72,9 @@ Click **Fix last result** and type what it should have written. The tool sends y
 - If the clean-up fails, your raw words are put on the clipboard.
 - A moving wave shows it hears you. Once there is text, a slim one stays below it.
 - The text updates when you pause, not word by word. English only for now.
-- Forgot to click a text box first? The text waits at the top of the screen. Click where you want it, or press Esc to discard it. After a minute it goes to the clipboard.
+- Forgot to click a text box first? The text waits at the top of the screen. Click where you want it, or press Esc to discard it. After 30 seconds it goes to the clipboard. Double-tapping right Alt instead drops it and starts a new dictation.
 - Windows doesn't allow pasting into programs running as administrator.
-- Copied text is put back on the clipboard afterwards; copied images and files are not.
+- Your dictation is wiped from the clipboard about 3 seconds after it's pasted. Text you had copied is put back; copied images and files are not.
 - Nothing heard? The mic may be muted. Many headsets mute when the mic arm is up. Open **Voice setup** to see or change which mic is used.
 
 ## Files

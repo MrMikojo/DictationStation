@@ -43,7 +43,7 @@ LONG_PAUSE_S = 1.3                      # after this pause, shorter pieces are s
 MAX_SEGMENT_S = 25
 MIN_SPEECH_S = 0.15
 LOCAL_WHISPER = "base.en"               # offline backup, if openai-whisper is installed
-CLICK_WAIT_S = 60                       # how long to wait for a click if no text box was selected
+CLICK_WAIT_S = 30                       # how long to wait for a click if no text box was selected
 LIVE_EDIT_GAP_S = 5.0                   # at most one live clean-up per this long (rate limits)
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -171,21 +171,77 @@ def write_clipboard(text: str, private: bool = False):
         win32clipboard.CloseClipboard()
 
 
-def paste(text: str):
-    """Paste into the focused app, then put back any text that was on the clipboard."""
-    old = read_clipboard()
-    write_clipboard(text.replace("\r\n", "\n").replace("\n", "\r\n"), private=True)
-    seq = win32clipboard.GetClipboardSequenceNumber()
-    deadline = time.monotonic() + 2                 # a held modifier would change Ctrl+V
-    while time.monotonic() < deadline and any(
-            user32.GetAsyncKeyState(k) & 0x8000 for k in (0x10, 0x11, 0x12, 0x5B, 0x5C)):
-        time.sleep(0.02)
-    for vk, flags in ((0x11, 0), (0x56, 0), (0x56, 2), (0x11, 2)):
-        user32.keybd_event(vk, 0, flags, 0)
-    if old is not None:
-        time.sleep(0.7)                             # slow apps read the clipboard late
-        if win32clipboard.GetClipboardSequenceNumber() == seq:
-            write_clipboard(old, private=True)
+def clear_clipboard():
+    _open_clipboard()
+    try:
+        win32clipboard.EmptyClipboard()
+    finally:
+        win32clipboard.CloseClipboard()
+
+
+class Paster:
+    """Puts text into the focused app through the clipboard, and wipes it from there afterwards.
+
+    The user's own copied text is put back. A dictation never is, so an old one can't be pasted again.
+    """
+    HOLD_S = 3.0                                    # busy apps read the clipboard late
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._mine = None                           # the dictation that is on the clipboard now
+        self._users = None                          # the text the user had copied before it
+        self._timer = None
+
+    def _put(self, text, private):
+        if self._timer:
+            self._timer.cancel()
+            self._timer = None
+        text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+        now = read_clipboard()
+        if self._mine is None or now != self._mine:         # otherwise it's still the last dictation
+            self._users = now
+        self._mine = text
+        write_clipboard(text, private)
+
+    def paste(self, text: str):
+        with self._lock:
+            self._put(text, private=True)
+            deadline = time.monotonic() + 2         # a held modifier would change Ctrl+V
+            while time.monotonic() < deadline and any(
+                    user32.GetAsyncKeyState(k) & 0x8000 for k in (0x10, 0x11, 0x12, 0x5B, 0x5C)):
+                time.sleep(0.02)
+            for vk, flags in ((0x11, 0), (0x56, 0), (0x56, 2), (0x11, 2)):
+                user32.keybd_event(vk, 0, flags, 0)
+            self._timer = threading.Timer(self.HOLD_S, self.wipe)
+            self._timer.daemon = True
+            self._timer.start()
+
+    def leave(self, text: str):
+        """Leave the text on the clipboard for the user to paste. The next dictation wipes it."""
+        with self._lock:
+            self._put(text, private=False)
+            self._users = None
+
+    def wipe(self):
+        """Take the pasted text off the clipboard, unless the user has copied something since."""
+        with self._lock:
+            if self._timer is None:
+                return
+            self._timer.cancel()
+            self._timer = None
+            try:
+                if read_clipboard() == self._mine:
+                    if self._users is None:
+                        clear_clipboard()
+                    else:
+                        write_clipboard(self._users, private=True)
+            except (DictationError, win32clipboard.error) as e:
+                print("clearing the clipboard failed:", e)
+            self._mine = self._users = None
+
+
+paster = Paster()
+paste = paster.paste
 
 
 # ------------------------------------------------------------------ dictation
@@ -460,9 +516,9 @@ class Overlay(tk.Toplevel):
         else:
             self.scope.place_forget()
 
-    def set_status(self, text, color=ACCENT):
+    def set_status(self, text, color=ACCENT, hint="double-tap right Alt: insert   Esc: discard"):
         self.status.config(text=text)
-        self.hint.config(text="" if color == RED else "double-tap right Alt: insert   Esc: discard")
+        self.hint.config(text="" if color == RED else hint)
         self.dot.config(fg=color)
 
     def set_text(self, text, pending=""):
@@ -1290,7 +1346,11 @@ class DictationStation(tk.Tk):
         elif self.phase == "recording":
             self.finish()
         elif self.phase == "waiting":
-            self.insert_now = True
+            if text_box_selected() is False:        # the user moved on: drop this text, don't paste it later
+                self.cancel()
+                self.start()
+            else:
+                self.insert_now = True
 
     def start(self):
         if self.hide_job:
@@ -1361,7 +1421,7 @@ class DictationStation(tk.Tk):
                 if session.missed and not session.cancelled:
                     note = note or f"Some speech was missed. {session.problem}"
             else:
-                write_clipboard(text)
+                paster.leave(text)
                 note = "Clean-up failed. Your raw words are on the clipboard."
         except Exception as e:  # noqa: BLE001
             print("dictation failed:", repr(e))
@@ -1375,7 +1435,7 @@ class DictationStation(tk.Tk):
             if text_box_selected() is False and not self._wait_for_click(session, text):
                 if session.cancelled:
                     return None
-                write_clipboard(text)
+                paster.leave(text)
                 return "No text box was clicked. Your text is on the clipboard."
         self.ui.put(self.overlay.hide)
         paste(text)
@@ -1387,7 +1447,8 @@ class DictationStation(tk.Tk):
             if self.session is session:
                 self.insert_now, self.phase = False, "waiting"
                 self.overlay.set_text(text)
-                self.overlay.set_status("Click where you want the text")
+                self.overlay.set_status("Click where you want the text",
+                                        hint="double-tap right Alt: new dictation   Esc: discard")
                 self.overlay.show(top=True)
         self.ui.put(show)
         button = 2 if user32.GetSystemMetrics(23) else 1        # the main one, also when they are swapped
@@ -1436,6 +1497,7 @@ class DictationStation(tk.Tk):
 
     def close(self):
         self._stop_mic()
+        paster.wipe()
         self.destroy()
 
 
