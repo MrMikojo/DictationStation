@@ -304,7 +304,7 @@ class Client:
             text, choice = "", {}
         if not text or choice.get("finish_reason") == "length":
             raise DictationError(f"{self.provider.name} sent back an incomplete answer.")
-        return "" if text == "[EMPTY]" else text
+        return "" if text.strip(". ") == "[EMPTY]" else text
 
     def transcribe(self, audio: np.ndarray, model: str, context: str = "", words=()) -> str:
         wav = to_wav(audio)

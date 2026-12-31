@@ -54,6 +54,7 @@ LIVE_EDIT_GAP_S = 5.0                   # at most one live clean-up per this lon
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+winmm = ctypes.WinDLL("winmm")
 
 
 # ------------------------------------------------------------------ keyboard
@@ -263,7 +264,9 @@ class Paster:
             while time.monotonic() < deadline and any(
                     user32.GetAsyncKeyState(k) & 0x8000 for k in (0x10, 0x11, 0x12, 0x5B, 0x5C)):
                 time.sleep(0.02)
-            _send_keys(((0x11, 0), (0x56, 0), (0x56, KEYEVENTF_KEYUP), (0x11, KEYEVENTF_KEYUP)))
+            _send_keys(((0x11, 0), (0x56, 0)))
+            time.sleep(0.02)
+            _send_keys(((0x56, KEYEVENTF_KEYUP), (0x11, KEYEVENTF_KEYUP)))
             self._timer = threading.Timer(self.HOLD_S, self.wipe)
             self._timer.daemon = True
             self._timer.start()
@@ -310,11 +313,42 @@ def transcribe_offline(audio: np.ndarray) -> str:
 
 
 # ------------------------------------------------------------------ microphone
+class WAVEINCAPSW(ctypes.Structure):
+    _fields_ = [("wMid", wintypes.WORD), ("wPid", wintypes.WORD), ("vDriverVersion", wintypes.UINT),
+                ("szPname", wintypes.WCHAR * 32), ("dwFormats", wintypes.DWORD),
+                ("wChannels", wintypes.WORD), ("wReserved1", wintypes.WORD)]
+
+
+winmm.waveInGetNumDevs.argtypes = []
+winmm.waveInGetNumDevs.restype = wintypes.UINT
+winmm.waveInGetDevCapsW.argtypes = [ctypes.c_size_t, ctypes.POINTER(WAVEINCAPSW), wintypes.UINT]
+winmm.waveInGetDevCapsW.restype = wintypes.UINT
+
+_last_audio_sig: tuple | None = None
+
+
+def audio_topology_signature() -> tuple:
+    """Fast (<1 ms) snapshot of Windows recording devices, with index 0 as the current Windows default."""
+    try:
+        count = winmm.waveInGetNumDevs()
+        names = []
+        caps = WAVEINCAPSW()
+        size = ctypes.sizeof(caps)
+        for i in range(count):
+            if winmm.waveInGetDevCapsW(i, ctypes.byref(caps), size) == 0:
+                names.append(caps.szPname)
+        return (count, tuple(names))
+    except Exception:  # noqa: BLE001
+        return ()
+
+
 def find_mics(refresh: bool) -> tuple[dict, str]:
     """({name: device index}, name of the Windows default). Refresh only while no mic is open."""
+    global _last_audio_sig
     if refresh:
         sd._terminate()                 # otherwise mics plugged in after the start are never seen
         sd._initialize()
+    _last_audio_sig = audio_topology_signature()
     for api in sd.query_hostapis():
         if "WASAPI" in api["name"]:
             devices = {i: sd.query_devices(i) for i in api["devices"]}
@@ -327,11 +361,14 @@ def find_mics(refresh: bool) -> tuple[dict, str]:
 def open_mic(name: str, on_block):
     """Start the named mic, or the Windows default if it's gone. Returns (stream, its name).
 
-    Avoids tearing down PortAudio on every dictation; only refreshes device enumeration if the
-    requested mic isn't listed or opening the stream fails.
+    Avoids tearing down PortAudio on every dictation; refreshes automatically when Windows'
+    recording devices or default mic changed (e.g. a headset was plugged in), or if opening fails.
     """
+    sig = audio_topology_signature()
+    changed = _last_audio_sig is not None and sig != _last_audio_sig
+    attempts = (True,) if changed else (False, True)
     last_err = None
-    for refresh in (False, True):
+    for refresh in attempts:
         mics, default = find_mics(refresh=refresh)
         if name and name not in mics and not refresh:
             continue
@@ -701,10 +738,12 @@ class KeySetup(tk.Toplevel):
         self.choice.pack(fill=tk.X, pady=(10, 8))
         line = tk.Frame(self, bg=BG)
         line.pack(fill=tk.X)
+        self._testing = False
         self.entry = field(line, show="\u2022", width=36)
         self.entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=5, padx=(0, 8))
         self.entry.bind("<Return>", lambda e: self.submit(self.entry.get()))
-        button(line, "Add", lambda: self.submit(self.entry.get()), ACCENT).pack(side=tk.LEFT)
+        self.add_btn = button(line, "Add", lambda: self.submit(self.entry.get()), ACCENT)
+        self.add_btn.pack(side=tk.LEFT)
         links = tk.Frame(self, bg=BG)
         links.pack(fill=tk.X, pady=(6, 0))
         link(links, "Get a key", lambda: webbrowser.open(self.provider.key_page)).pack(side=tk.LEFT)
@@ -754,10 +793,14 @@ class KeySetup(tk.Toplevel):
         self.note.config(text=text, fg=color)
 
     def submit(self, key):
+        if self._testing:
+            return
         p, key = self.provider, key.strip()
         if not key or not key.isascii() or not key.isprintable() or " " in key:
             self.say("Paste the whole key first.")
             return
+        self._testing = True
+        self.add_btn.config(state=tk.DISABLED)
         self.say(f"Testing {p.name}\u2026", DIM)
 
         def work():
@@ -777,6 +820,8 @@ class KeySetup(tk.Toplevel):
         if not error:
             self.app.connect(client, GREEN, "Connected")
         if self.winfo_exists():
+            self._testing = False
+            self.add_btn.config(state=tk.NORMAL)
             if error:
                 self.say(error)
             else:
