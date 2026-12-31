@@ -40,8 +40,11 @@ class Provider:
     extra: dict = field(default_factory=dict)       # extra settings for edits
 
 
-# Tried in this order. Each one can do both speech and edits, so any single key is enough.
+# Tried in this order. Deepgram is speech-only (pairs with Groq/Gemini for edits); the others do both.
 PROVIDERS = (
+    Provider("deepgram", "Deepgram", "Deepgram (speech only, $200 free)",
+             "https://api.deepgram.com/v1", "https://console.deepgram.com",
+             "DEEPGRAM_API_KEY", "deepgram", ("nova-3",), ()),
     Provider("groq", "Groq", "Groq (free plan, fastest)", "https://api.groq.com/openai/v1",
              "https://console.groq.com/keys", "GROQ_API_KEY", "whisper",
              ("whisper-large-v3-turbo", "whisper-large-v3"),
@@ -231,7 +234,8 @@ class Client:
         s = getattr(self._local, "session", None)
         if s is None:
             s = requests.Session()
-            s.headers["Authorization"] = f"Bearer {self._key}"
+            scheme = "Token" if self.provider.speech == "deepgram" else "Bearer"
+            s.headers["Authorization"] = f"{scheme} {self._key}"
             self._local.session = s
         return s
 
@@ -298,7 +302,8 @@ class Client:
 
     def check(self):
         """Raise DictationError if the key doesn't work."""
-        self._request("GET", "/models", 10)
+        path = "/projects" if self.provider.speech == "deepgram" else "/models"
+        self._request("GET", path, 10)
 
     def _chat(self, body: dict, timeout: float) -> str:
         res = self._request("POST", "/chat/completions", timeout, json=body)
@@ -313,6 +318,23 @@ class Client:
 
     def transcribe(self, audio: np.ndarray, model: str, context: str = "", words=()) -> str:
         wav = to_wav(audio)
+        if self.provider.speech == "deepgram":
+            params: list[tuple[str, str]] = [
+                ("model", model), ("language", "en"), ("smart_format", "true"), ("punctuate", "true"),
+            ]
+            budget = 0
+            for w in words:
+                if budget + len(w) > 500:
+                    break
+                params.append(("keyterm", w))
+                budget += len(w) + 1
+            res = self._request("POST", "/listen", 30, params=params, data=wav,
+                                headers={"Content-Type": "audio/wav"})
+            try:
+                text = res["results"]["channels"][0]["alternatives"][0].get("transcript") or ""
+            except (KeyError, IndexError, TypeError, AttributeError):
+                text = ""
+            return clean_segment(text)
         while len(", ".join(words)) > 300:                  # keep Whisper prompt safely under 224 tokens
             words = words[:-1]
         names = f"Names and terms: {', '.join(words)}." if words else ""
@@ -436,9 +458,13 @@ class Pool:
         left = [c.remaining_speech(m) for c in self._in_order() for m in c.provider.speech_models]
         return bool(left) and None not in left and sum(left) < self.LOW
 
+    def has_edit_provider(self) -> bool:
+        """Whether at least one connected provider can run LLM text clean-up."""
+        return any(c.provider.edit_models for c in self._in_order())
+
     def live_is_best(self) -> bool:
-        """True if every connected provider uses the same model for live and final edits."""
-        clients = self._in_order()
+        """True if every connected edit provider uses the same model for live and final edits."""
+        clients = [c for c in self._in_order() if c.provider.edit_models]
         return bool(clients) and all(len(c.provider.edit_models) == 1 for c in clients)
 
     def practice(self, picked: dict) -> str:

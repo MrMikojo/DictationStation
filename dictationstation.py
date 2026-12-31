@@ -466,6 +466,8 @@ class Session:
         valid = [x for x in self.lines if x != MISSED_MARKER]
         if self.cancelled or not valid:
             return "", True
+        if not self.pool.has_edit_provider():
+            return voice.expand(self.pool.replacements, " ".join(valid)), True
         # Skip a redundant final LLM call if the live edit already processed all lines with the best model.
         if not self.missed and self.edited_lines == len(self.lines) and self._edited_with_best:
             return self.edited, True
@@ -563,7 +565,7 @@ class Session:
                 break
             with self._lock:
                 unchanged = self.edited_lines == len(self.lines)
-            if self._done or self._finishing or self.cancelled or unchanged:
+            if self._done or self._finishing or self.cancelled or unchanged or not self.pool.has_edit_provider():
                 continue
             last = time.monotonic()
             try:
@@ -845,7 +847,10 @@ class KeySetup(tk.Toplevel):
     def pick(self):
         self.choice.selection_clear()
         self.entry.delete(0, tk.END)
-        self.say("Paste your key. One provider is enough; more are backups.", DIM)
+        note = ("Speech only — also add Groq or Gemini for spoken edit commands."
+                if not self.provider.edit_models else
+                "Paste your key. One provider is enough; more are backups.")
+        self.say(note, DIM)
         self.found = opencode_key(self.provider)
         self.opencode.pack_forget()
         if self.found:
