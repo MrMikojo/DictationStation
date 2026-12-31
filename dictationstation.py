@@ -94,9 +94,16 @@ user32.PostThreadMessageW.restype = wintypes.BOOL
 user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
 user32.SendInput.restype = wintypes.UINT
 user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW = 0x08000000, 0x00000080
 
 
 def _send_keys(events: tuple[tuple[int, int], ...]):
@@ -625,11 +632,18 @@ class VoiceLine(tk.Canvas):
 
 
 class Overlay(tk.Toplevel):
-    """Floating draft. It never takes focus, so the cursor stays in the user's app."""
+    """Floating draft. Stays non-activating until clicked, so the user can either keep typing
+    in their app or click into the popup to make quick edits before double-tapping right Alt.
+    """
     W, H = 640, 198                         # room for four whole lines of text
 
-    def __init__(self, master):
+    def __init__(self, master, on_user_edit=lambda: None):
         super().__init__(master, bg=BG)
+        self.on_user_edit = on_user_edit
+        self._editable = False
+        self._programmatic = False
+        self.edited_by_user = False
+        self.manual_text = ""
         self.overrideredirect(True)
         self.attributes("-topmost", True)
         top = tk.Frame(self, bg=BG)
@@ -640,9 +654,12 @@ class Overlay(tk.Toplevel):
         self.status.pack(side=tk.LEFT, padx=6)
         self.hint = tk.Label(top, bg=BG, fg=DIM, font=("Segoe UI", 9))
         self.hint.pack(side=tk.RIGHT)
-        self.body = tk.Text(self, bg=BG, fg=TEXT, relief=tk.FLAT, wrap=tk.WORD, font=("Segoe UI", 12),
-                            highlightthickness=0, padx=16, pady=2, state=tk.DISABLED, takefocus=0)
+        self.body = tk.Text(self, bg=BG, fg=TEXT, insertbackground=TEXT, selectbackground=ACCENT,
+                            selectforeground=TEXT, relief=tk.FLAT, wrap=tk.WORD, font=("Segoe UI", 12),
+                            highlightthickness=0, padx=16, pady=2, state=tk.DISABLED, takefocus=1, undo=True)
         self.body.tag_configure("pending", foreground=DIM)
+        self.body.bind("<Button-1>", self._on_click)
+        self.body.bind("<<Modified>>", self._on_modified)
         self.scope = VoiceLine(self, self.W - 32)               # before there is text
         self.bar = VoiceLine(self, self.W - 32, 22)             # below the text
         self.wave = None                                        # the one in use while listening
@@ -650,9 +667,49 @@ class Overlay(tk.Toplevel):
         self.body.pack(fill=tk.BOTH, expand=True)
         self.hide()
         self.update_idletasks()
-        hwnd = user32.GetAncestor(self.winfo_id(), 2)
-        style = user32.GetWindowLongW(hwnd, -20)
-        user32.SetWindowLongW(hwnd, -20, style | 0x08000000 | 0x80)     # no-activate, not in Alt+Tab
+        self.hwnd = user32.GetAncestor(self.winfo_id(), 2)
+        self._set_noactivate(True)
+
+    def _set_noactivate(self, on: bool):
+        if not getattr(self, "hwnd", None):
+            return
+        style = user32.GetWindowLongW(self.hwnd, -20)
+        if on:
+            style = style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+        else:
+            style = (style & ~WS_EX_NOACTIVATE) | WS_EX_TOOLWINDOW
+        user32.SetWindowLongW(self.hwnd, -20, style)
+
+    def _on_click(self, _event=None):
+        if not self._editable:
+            return
+        self._set_noactivate(False)
+        user32.SetForegroundWindow(self.hwnd)
+        self.body.focus_set()
+
+    def _on_modified(self, _event=None):
+        if not self.body.edit_modified():
+            return
+        self.body.edit_modified(False)
+        if self._programmatic or not self._editable:
+            return
+        self.manual_text = self.body.get("1.0", "end-1c")
+        self.body.tag_remove("pending", "1.0", tk.END)
+        first_edit = not self.edited_by_user
+        self.edited_by_user = True
+        if first_edit:
+            self.on_user_edit()
+
+    def set_editable(self, on: bool):
+        self._editable = on
+        self.body.config(state=tk.NORMAL if on else tk.DISABLED, cursor="xterm" if on else "arrow")
+        if not on:
+            self.edited_by_user = False
+            self.manual_text = ""
+            self._set_noactivate(True)
+
+    def get_text(self) -> str:
+        return self.body.get("1.0", "end-1c")
 
     def show(self, top=False):
         x, y = (self.winfo_screenwidth() - self.W) // 2, 40 if top else self.winfo_screenheight() - self.H - 90
@@ -660,6 +717,9 @@ class Overlay(tk.Toplevel):
 
     def hide(self):
         self.geometry(f"{self.W}x{self.H}+-9000+-9000")     # moving it avoids focus changes
+        self.edited_by_user = False
+        self.manual_text = ""
+        self._set_noactivate(True)
 
     def listen(self, on=True):
         """Show the big wave until there is text, then the slim one below it."""
@@ -677,19 +737,28 @@ class Overlay(tk.Toplevel):
         self.hint.config(text="" if color == RED else hint)
         self.dot.config(fg=color)
 
-    def set_text(self, text, pending=""):
+    def set_text(self, text, pending="", force=False):
+        if self.edited_by_user and not force:
+            return
         if self.wave is self.scope and (text or pending):
             self.scope.place_forget()
             self.bar.swing = self.scope.swing
             self.bar.itemconfig("all", state=tk.NORMAL)
             self.wave = self.bar
-        self.body.config(state=tk.NORMAL)
-        self.body.delete("1.0", tk.END)
-        self.body.insert(tk.END, text)
-        if pending:
-            self.body.insert(tk.END, (" " if text else "") + pending, "pending")
-        self.body.config(state=tk.DISABLED)
-        self.body.see(tk.END)
+        self._programmatic = True
+        try:
+            self.body.config(state=tk.NORMAL)
+            self.body.delete("1.0", tk.END)
+            self.body.insert(tk.END, text)
+            if pending:
+                self.body.insert(tk.END, (" " if text else "") + pending, "pending")
+            self.body.edit_modified(False)
+            self.body.edit_reset()
+            if not self._editable:
+                self.body.config(state=tk.DISABLED)
+            self.body.see(tk.END)
+        finally:
+            self._programmatic = False
 
 
 def dark_dropdown(root):
@@ -1377,7 +1446,8 @@ class DictationStation(tk.Tk):
         self.fix = button(line, "Fix last result", self.fix_last)
         self.fix.config(state=tk.DISABLED)
         self.fix.pack(side=tk.LEFT, padx=4)
-        self.overlay = Overlay(self)
+        self.overlay = Overlay(self, on_user_edit=self._on_overlay_edit)
+        self.target_hwnd = None
         self.ui: queue.Queue = queue.Queue()        # Tk may only be touched from this thread
         self.phase = "idle"                         # idle, recording, finishing, waiting (for a click)
         self.insert_now = False
@@ -1515,6 +1585,25 @@ class DictationStation(tk.Tk):
         finally:
             self.after(20, self._pump)
 
+    def _own_hwnds(self) -> set:
+        return {user32.GetAncestor(self.winfo_id(), 2), self.overlay.hwnd}
+
+    def _on_overlay_edit(self):
+        if self.phase == "recording":
+            self._stop_mic()
+            self.overlay.listen(False)
+            self.overlay.set_status("Editing", ACCENT, "double-tap right Alt: insert   Esc: discard")
+        elif self.phase == "waiting":
+            self.overlay.set_status("Editing — click where you want the text", ACCENT,
+                                    "double-tap right Alt: insert   Esc: discard")
+
+    def _restore_target(self):
+        """Return focus to the window that was active before the user clicked into the overlay."""
+        fg = user32.GetForegroundWindow()
+        if fg in self._own_hwnds() and self.target_hwnd and user32.IsWindow(self.target_hwnd):
+            user32.SetForegroundWindow(self.target_hwnd)
+            time.sleep(0.06)
+
     def toggle(self):
         if self.phase == "idle":
             setup = self.voice_window
@@ -1524,7 +1613,9 @@ class DictationStation(tk.Tk):
         elif self.phase == "recording":
             self.finish()
         elif self.phase == "waiting":
-            if text_box_selected() is False:        # the user moved on: drop this text, don't paste it later
+            if self.overlay.edited_by_user or user32.GetForegroundWindow() in self._own_hwnds():
+                self.insert_now = True
+            elif text_box_selected() is False:      # the user moved on: drop this text, don't paste it later
                 self.cancel()
                 self.start()
             else:
@@ -1535,10 +1626,16 @@ class DictationStation(tk.Tk):
             self.after_cancel(self.hide_job)
             self.hide_job = None
         if not self.pool.clients:
-            self.overlay.set_text("")
+            self.overlay.set_editable(False)
+            self.overlay.set_text("", force=True)
             self.message("No API key yet. Click the API circle in the DictationStation window.")
             return
-        self.overlay.set_text("")
+        fg = user32.GetForegroundWindow()
+        if fg and fg not in self._own_hwnds():
+            self.target_hwnd = fg
+        self.overlay.edited_by_user = False
+        self.overlay.set_editable(True)
+        self.overlay.set_text("", force=True)
         self.overlay.set_status("Starting\u2026", DIM)
         self.overlay.show()
         self.update_idletasks()
@@ -1585,52 +1682,73 @@ class DictationStation(tk.Tk):
         self.phase = "finishing"
         self._stop_mic()
         self.overlay.listen(False)
-        self.overlay.set_status("Finishing\u2026", DIM)
-        threading.Thread(target=self._deliver, args=(self.session,), daemon=True).start()
+        manual_text = self.overlay.get_text().strip() if self.overlay.edited_by_user else None
+        self.overlay.set_status("Inserting\u2026" if manual_text is not None else "Finishing\u2026", DIM)
+        threading.Thread(target=self._deliver, args=(self.session, manual_text), daemon=True).start()
 
-    def _deliver(self, session):
+    def _deliver(self, session, manual_text=None):
         note = None
         try:
-            text, clean = session.finish()
-            if session.cancelled:
-                return
-            if clean and session.lines and not session.missed:
-                said = "\n".join(session.lines)
-                self.ui.put(lambda: self.remember(said, text))
-            if not text and session.missed:
-                note = f"Your speech couldn't be read. {session.problem}"
-            elif not text:
-                note = "Nothing to insert." if session.lines else "I didn't hear anything. Is your mic muted?"
-            elif clean:
-                note = self._insert(session, text)
-                if session.missed and not session.cancelled:
-                    note = note or f"Some speech was missed. {session.problem}"
+            if manual_text is not None:
+                with session._lock:
+                    said = "\n".join(x for x in session.lines if x != MISSED_MARKER)
+                session.cancel()
+                if not manual_text:
+                    note = "Nothing to insert."
+                else:
+                    if said:
+                        self.ui.put(lambda: self.remember(said, manual_text))
+                    note = self._insert(session, manual_text, manual=True)
             else:
-                paster.leave(text)
-                note = "Clean-up failed. Your raw words are on the clipboard."
+                text, clean = session.finish()
+                if session.cancelled:
+                    return
+                if clean and session.lines and not session.missed:
+                    said = "\n".join(session.lines)
+                    self.ui.put(lambda: self.remember(said, text))
+                if not text and session.missed:
+                    note = f"Your speech couldn't be read. {session.problem}"
+                elif not text:
+                    note = "Nothing to insert." if session.lines else "I didn't hear anything. Is your mic muted?"
+                elif clean:
+                    note = self._insert(session, text)
+                    if session.missed and not session.cancelled:
+                        note = note or f"Some speech was missed. {session.problem}"
+                else:
+                    paster.leave(text)
+                    note = "Clean-up failed. Your raw words are on the clipboard."
         except Exception as e:  # noqa: BLE001
             print("dictation failed:", repr(e))
             note = str(e) if isinstance(e, DictationError) else "Something went wrong. See app.log in the .dictationstation folder."
         self.ui.put(lambda: self._end(session, note))
 
-    def _insert(self, session, text):
+    def _insert(self, session, text, manual=False):
         """Paste, but if no text box is selected, wait until the user clicks one. Returns a problem to show."""
+        self._restore_target()
         if text_box_selected() is False:
             time.sleep(0.2)                         # it may have been changing just then
-            if text_box_selected() is False and not self._wait_for_click(session, text):
-                if session.cancelled:
-                    return None
-                paster.leave(text)
-                return "No text box was clicked. Your text is on the clipboard."
+            if text_box_selected() is False:
+                waited = self._wait_for_click(session, text, manual=manual)
+                if waited is None:
+                    if self.session is not session or (session.cancelled and not manual):
+                        return None
+                    paster.leave(text)
+                    return "No text box was clicked. Your text is on the clipboard."
+                text = waited
+                if not text:
+                    self.ui.put(self.overlay.hide)
+                    return "Nothing to insert."
+                self._restore_target()
         self.ui.put(self.overlay.hide)
         paste(text)
         return None
 
-    def _wait_for_click(self, session, text) -> bool:
-        """True once a text box was clicked or the shortcut was used. Other clicks are ignored."""
+    def _wait_for_click(self, session, text, manual=False) -> str | None:
+        """Return final text once a text box was clicked or the shortcut was used, or None on timeout/cancel."""
         def show():
             if self.session is session:
                 self.insert_now, self.phase = False, "waiting"
+                self.overlay.set_editable(True)
                 self.overlay.set_text(text)
                 self.overlay.set_status("Click where you want the text",
                                         hint="double-tap right Alt: new dictation   Esc: discard")
@@ -1638,21 +1756,26 @@ class DictationStation(tk.Tk):
         self.ui.put(show)
         button = 2 if user32.GetSystemMetrics(23) else 1        # the main one, also when they are swapped
         end, was_down = time.monotonic() + CLICK_WAIT_S, False
-        while time.monotonic() < end and not session.cancelled:
+        own = self._own_hwnds()
+        while time.monotonic() < end and (manual or not session.cancelled) and self.session is session:
             if self.phase == "waiting" and self.insert_now:
-                return True
+                return self.overlay.manual_text.strip() if self.overlay.edited_by_user else text
             down = bool(user32.GetAsyncKeyState(button) & 0x8000)
             if was_down and not down:
+                selected = False
                 for _ in range(4):                  # give the app a moment to select the box
                     time.sleep(0.12)
-                    selected = text_box_selected()
-                    if selected or session.cancelled:
+                    if user32.GetForegroundWindow() in own:
+                        selected = False            # user clicked inside our own popup to edit
                         break
-                if selected is not False and not session.cancelled:
-                    return True
+                    selected = text_box_selected()
+                    if selected or (not manual and session.cancelled):
+                        break
+                if selected is not False and (manual or not session.cancelled):
+                    return self.overlay.manual_text.strip() if self.overlay.edited_by_user else text
             was_down = down
             time.sleep(0.01)
-        return False
+        return None
 
     def _end(self, session, note):
         if self.session is not session:
@@ -1668,6 +1791,7 @@ class DictationStation(tk.Tk):
         self.session.cancel()
         self.session, self.phase = None, "idle"
         self.overlay.hide()
+        self._restore_target()
 
     def message(self, text):
         """The first sentence goes on top, the rest below it."""
@@ -1675,7 +1799,8 @@ class DictationStation(tk.Tk):
         if "usage limit" in rest and len(self.pool.clients) == 1:
             rest += " Click the API circle to add a second provider, or try again later."
         self.overlay.listen(False)
-        self.overlay.set_text(rest)
+        self.overlay.set_editable(False)
+        self.overlay.set_text(rest, force=True)
         self.overlay.set_status(head.rstrip("."), RED)
         self.overlay.show()
         self.hide_job = self.after(8000 if rest else 3500, self.overlay.hide)
