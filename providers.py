@@ -44,7 +44,8 @@ class Provider:
 PROVIDERS = (
     Provider("groq", "Groq", "Groq (free plan, fastest)", "https://api.groq.com/openai/v1",
              "https://console.groq.com/keys", "GROQ_API_KEY", "whisper",
-             ("whisper-large-v3-turbo", "whisper-large-v3"), ("openai/gpt-oss-120b", "openai/gpt-oss-20b"),
+             ("whisper-large-v3-turbo", "whisper-large-v3"),
+             ("openai/gpt-oss-120b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"),
              {"reasoning_effort": "low"}),
     Provider("openai", "OpenAI", "OpenAI (paid)", "https://api.openai.com/v1",
              "https://platform.openai.com/api-keys", "OPENAI_API_KEY", "gpt",
@@ -337,11 +338,19 @@ class Client:
                             files={"file": ("speech.wav", wav, "audio/wav")})
         return clean_segment(res.get("text") or "")
 
+    def _extra_for(self, model: str) -> dict:
+        """Return provider extra params compatible with this specific model."""
+        if not self.provider.extra:
+            return {}
+        if "reasoning_effort" in self.provider.extra and model.startswith("llama-"):
+            return {k: v for k, v in self.provider.extra.items() if k != "reasoning_effort"}
+        return dict(self.provider.extra)
+
     def practice(self, picked: dict, model: str) -> str:
         lists = "\n".join(f"{g}: {'; '.join(words)}" for g, words in picked.items() if words)
         return self._chat({"model": model, "temperature": 0.7, "max_completion_tokens": 1500, "messages": [
             {"role": "system", "content": PRACTICE_PROMPT}, {"role": "user", "content": lists}],
-            **self.provider.extra}, 20)
+            **self._extra_for(model)}, 20)
 
     def edit(self, raw: str, model: str, words=(), examples=(), phrases=(), timeout: float = 25) -> str:
         # Keep the system prompt + examples prefix 100% static across calls for provider prompt caching.
@@ -366,7 +375,7 @@ class Client:
         return self._chat({
             "model": model, "temperature": 0, "max_completion_tokens": 1024 + len(raw),
             "messages": turns,
-            **self.provider.extra}, timeout)
+            **self._extra_for(model)}, timeout)
 
 
 class Pool:

@@ -43,14 +43,17 @@ from providers import (PROVIDERS, SAMPLE_RATE, Client, DictationError, Pool, cle
                        load_key, opencode_key, save_key, saved_key)
 
 BLOCK = SAMPLE_RATE * 30 // 1000        # 30 ms of audio
-SEGMENT_PAUSE_S = 0.6                   # a pause this long sends what was said so far, if that is
-SEGMENT_MIN_S = 5.0                     # at least this much: every piece costs a request
-LONG_PAUSE_S = 1.3                      # after this pause, shorter pieces are sent too
-MAX_SEGMENT_S = 25
+SEGMENT_PAUSE_S = 0.4                   # a natural breath sends what was said so far, if that is
+SEGMENT_MIN_S = 3.5                     # at least this much: keeps 130+ WPM speech streaming live
+LONG_PAUSE_S = 0.9                      # after this pause, shorter pieces are sent too
+SOFT_SEGMENT_S = 8.5                    # after this much continuous speech, split on any tiny breath
+MICRO_PAUSE_S = 0.15                    # a brief dip between words to avoid chopping mid-word
+MAX_SEGMENT_S = 15                      # hard cap in normal mode (saving mode uses 25s)
+SAVING_MAX_SEGMENT_S = 25
 MIN_SPEECH_S = 0.15
 LOCAL_WHISPER = "base.en"               # offline backup, if openai-whisper is installed
 CLICK_WAIT_S = 30                       # how long to wait for a click if no text box was selected
-LIVE_EDIT_GAP_S = 5.0                   # at most one live clean-up per this long (rate limits)
+LIVE_EDIT_GAP_S = 3.0                   # at most one live clean-up per this long (rate limits)
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -497,10 +500,16 @@ class Session:
             elif speech_s < MIN_SPEECH_S and quiet_s >= LONG_PAUSE_S:
                 # Discard brief non-speech clicks/breaths instead of buffering 25s in saving mode.
                 buf, speech_s, quiet_s = buf[-12:], 0.0, 0.0
-            elif len(buf) * block_s >= MAX_SEGMENT_S or not self.saving and (
-                    quiet_s >= LONG_PAUSE_S or quiet_s >= SEGMENT_PAUSE_S and len(buf) * block_s >= SEGMENT_MIN_S):
-                self._send(buf, speech_s, quiet_s)
-                buf, speech_s, quiet_s = [], 0.0, 0.0
+            else:
+                dur_s = len(buf) * block_s
+                max_s = SAVING_MAX_SEGMENT_S if self.saving else MAX_SEGMENT_S
+                should_send = dur_s >= max_s or (not self.saving and (
+                    quiet_s >= LONG_PAUSE_S
+                    or (quiet_s >= SEGMENT_PAUSE_S and dur_s >= SEGMENT_MIN_S)
+                    or (quiet_s >= MICRO_PAUSE_S and dur_s >= SOFT_SEGMENT_S)))
+                if should_send:
+                    self._send(buf, speech_s, quiet_s)
+                    buf, speech_s, quiet_s = [], 0.0, 0.0
         self._send(buf, speech_s, quiet_s)
         self._segments.put(None)
 
@@ -546,8 +555,9 @@ class Session:
                 break
             with self._lock:
                 line_count = len(self.lines)
-            # Keep short dictations snappy (5s), but ease off live re-edits on long dictations (up to 10s).
-            gap = min(10.0, max(LIVE_EDIT_GAP_S, line_count * 0.8))
+            # Keep short dictations snappy (3s), ease off on long dictations (up to 8s) or saving mode.
+            base_gap = 6.0 if self.saving else LIVE_EDIT_GAP_S
+            gap = min(8.0, max(base_gap, line_count * 0.6))
             remaining = gap - (time.monotonic() - last)
             if remaining > 0 and self._stop_event.wait(remaining):
                 break
