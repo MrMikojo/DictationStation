@@ -657,8 +657,6 @@ class Overlay(tk.Toplevel):
     def show(self, top=False):
         x, y = (self.winfo_screenwidth() - self.W) // 2, 40 if top else self.winfo_screenheight() - self.H - 90
         self.geometry(f"{self.W}x{self.H}+{x}+{y}")
-        self.attributes("-topmost", True)
-        self.lift()
 
     def hide(self):
         self.geometry(f"{self.W}x{self.H}+-9000+-9000")     # moving it avoids focus changes
