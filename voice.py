@@ -1,4 +1,5 @@
 """What the tool learns about you: voice level, your dictionary and your corrections."""
+import copy
 import difflib
 import json
 import os
@@ -41,15 +42,28 @@ MAX_EXAMPLES, MAX_EXAMPLE_CHARS = 12, 3000      # they are sent with every reque
 
 
 def load() -> dict:
+    base = copy.deepcopy(DEFAULTS)
     try:
         if not os.path.exists(PATH) and os.path.exists(OLD_PATH):
             os.makedirs(os.path.dirname(PATH), exist_ok=True)
             os.replace(OLD_PATH, PATH)
         with open(PATH, encoding="utf-8") as f:
             saved = json.load(f)
-        return DEFAULTS | {k: v for k, v in saved.items() if type(v) is type(DEFAULTS.get(k))}
+        if not isinstance(saved, dict):
+            return base
+        for k, v in saved.items():
+            if k not in DEFAULTS:
+                continue
+            expected = type(DEFAULTS[k])
+            if expected is float and isinstance(v, (int, float)) and not isinstance(v, bool):
+                base[k] = float(v)
+            elif type(v) is expected:
+                base[k] = v
+        base["min_level"] = max(base["min_level"], 1e-5)
+        base["noise_ratio"] = max(base["noise_ratio"], 1.2)
+        return base
     except (OSError, ValueError, AttributeError):
-        return dict(DEFAULTS)
+        return base
 
 
 def save(settings: dict):
@@ -94,6 +108,8 @@ def match(passage: str, heard: str) -> float:
     def words(s):
         return [w for w in re.findall(r"[a-z]+", s.lower().replace("i'm", "i am")) if w not in FILLERS]
     want, got = words(passage), words(heard)
+    if not want:
+        return 0.0
     blocks = difflib.SequenceMatcher(None, want, got, autojunk=False).get_matching_blocks()
     return sum(b.size for b in blocks) / len(want)
 
@@ -181,7 +197,7 @@ def expand(replacements, text: str) -> str:
     def swap(m):
         write = next(w for (_, w), found in zip(pairs, m.groups()) if found)
         end = m.group("end")
-        return write if end and write[-1] in ".!?" else write + end
+        return write if end and write and write[-1] in ".!?" else write + end
     return re.sub(f"(?:{pattern})(?P<end>[.!?]?)", swap, text, flags=re.I)
 
 

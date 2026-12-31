@@ -1,13 +1,13 @@
 """Tells whether a text box is selected, by asking Windows' accessibility service."""
 import ctypes
+import queue
 import threading
 import uuid
 from ctypes import wintypes
 
 user32 = ctypes.WinDLL("user32")
 ole32 = ctypes.WinDLL("ole32")
-user32.GetForegroundWindow.restype = wintypes.HWND
-user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+oleaut32 = ctypes.WinDLL("oleaut32")
 
 VALUE_READ_ONLY, CONTROL_TYPE, HAS_VALUE = 30046, 30003, 30043
 EDIT, DOCUMENT = 50004, 50030
@@ -29,8 +29,30 @@ class VARIANT(ctypes.Structure):
                 ("more", ctypes.c_void_p)]
 
 
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(GUITHREADINFO)]
+user32.GetGUIThreadInfo.restype = wintypes.BOOL
+ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+ole32.CoInitializeEx.restype = ctypes.c_long
+ole32.CoUninitialize.argtypes = []
+ole32.CoUninitialize.restype = None
+ole32.CoCreateInstance.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD,
+                                   ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+ole32.CoCreateInstance.restype = ctypes.c_long
+oleaut32.VariantClear.argtypes = [ctypes.POINTER(VARIANT)]
+oleaut32.VariantClear.restype = ctypes.c_long
+
+
 def _guid(text):
     return (ctypes.c_byte * 16).from_buffer_copy(uuid.UUID(text).bytes_le)
+
+
+_CLSID_UIA = _guid("ff48dba4-60ef-4201-aa87-54103eef594e")
+_IID_UIA = _guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee")
 
 
 def _call(obj, index, *args):
@@ -47,26 +69,70 @@ def _property(element, number):
         return ctypes.c_int(var.value & 0xFFFFFFFF).value
     if var.vt == 11:                                # yes or no
         return bool(var.value & 0xFFFF)
-    ctypes.WinDLL("oleaut32").VariantClear(ctypes.byref(var))
+    oleaut32.VariantClear(ctypes.byref(var))
     return None
+
+
+class _UIAWorker:
+    """Persistent COM/UIAutomation worker thread, replaced only if a frozen app hangs it."""
+
+    def __init__(self):
+        self._req: queue.Queue = queue.Queue()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        hr = ole32.CoInitializeEx(None, 0)
+        service = ctypes.c_void_p()
+        try:
+            if ole32.CoCreateInstance(_CLSID_UIA, None, 1, _IID_UIA, ctypes.byref(service)):
+                service = ctypes.c_void_p()
+            while True:
+                reply = self._req.get()
+                if reply is None:
+                    break
+                result = None
+                if service:
+                    element = ctypes.c_void_p()
+                    try:
+                        if not _call(service, 8, ctypes.pointer(element)) and element:  # GetFocusedElement
+                            result = tuple(_property(element, n)
+                                           for n in (CONTROL_TYPE, HAS_VALUE, VALUE_READ_ONLY))
+                    finally:
+                        if element:
+                            _call(element, 2)       # Release
+                reply.put(result)
+        finally:
+            if service:
+                _call(service, 2)                   # Release
+            if hr >= 0:
+                ole32.CoUninitialize()
+
+    def query(self, timeout: float = 1.0):
+        reply: queue.Queue = queue.Queue(maxsize=1)
+        self._req.put(reply)
+        return reply.get(timeout=timeout)
+
+
+_worker_lock = threading.Lock()
+_worker: _UIAWorker | None = None
 
 
 def _focused():
     """(control type, has a value, is read-only) of the selected element, or None."""
-    ole32.CoInitializeEx(None, 0)
-    service, element = ctypes.c_void_p(), ctypes.c_void_p()
+    global _worker
+    with _worker_lock:
+        if _worker is None:
+            _worker = _UIAWorker()
+        worker = _worker
     try:
-        if ole32.CoCreateInstance(_guid("ff48dba4-60ef-4201-aa87-54103eef594e"), None, 1,
-                                  _guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), ctypes.byref(service)):
-            return None
-        if _call(service, 8, ctypes.pointer(element)) or not element:           # GetFocusedElement
-            return None
-        return tuple(_property(element, n) for n in (CONTROL_TYPE, HAS_VALUE, VALUE_READ_ONLY))
-    finally:
-        for obj in (element, service):
-            if obj:
-                _call(obj, 2)                       # Release
-        ole32.CoUninitialize()
+        return worker.query(1.0)
+    except queue.Empty:
+        # A frozen app hung UIA; abandon this worker and spin up a fresh one next time.
+        with _worker_lock:
+            if _worker is worker:
+                _worker = None
+        return None
 
 
 def _judge(kind, has_value, read_only):
@@ -94,8 +160,5 @@ def text_box_selected() -> bool | None:
     user32.GetClassNameW(window, name, 64)
     if name.value in DESKTOP:
         return False
-    found = []
-    ask = threading.Thread(target=lambda: found.append(_focused()), daemon=True)
-    ask.start()
-    ask.join(1.0)                                   # a frozen app may never answer
-    return _judge(*found[0]) if found and found[0] else None
+    found = _focused()
+    return _judge(*found) if found else None

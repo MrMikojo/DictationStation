@@ -22,7 +22,13 @@ APP_ID = "MrMikojo.DictationStation"     # the same as in installer.iss
 if sys.stdout is None or sys.stderr is None:        # started with pythonw: no console
     _dir = os.path.join(os.path.expanduser("~"), ".dictationstation")
     os.makedirs(_dir, exist_ok=True)
-    _log = open(os.path.join(_dir, "app.log"), "a", encoding="utf-8", buffering=1)
+    _log_path = os.path.join(_dir, "app.log")
+    try:
+        if os.path.exists(_log_path) and os.path.getsize(_log_path) > 1_000_000:
+            os.replace(_log_path, _log_path + ".old")
+    except OSError:
+        pass
+    _log = open(_log_path, "a", encoding="utf-8", buffering=1)
     sys.stdout = sys.stdout or _log
     sys.stderr = sys.stderr or _log
 
@@ -51,8 +57,9 @@ kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 
 # ------------------------------------------------------------------ keyboard
-VK_ESCAPE, VK_RMENU, VK_MASK = 0x1B, 0xA5, 0xE8     # 0xE8 is an unassigned key
-WM_KEYUP, WM_SYSKEYUP = 0x0101, 0x0105
+VK_ESCAPE, VK_LCONTROL, VK_RMENU, VK_MASK = 0x1B, 0xA2, 0xA5, 0xE8     # 0xE8 is an unassigned key
+WM_KEYUP, WM_SYSKEYUP, WM_QUIT = 0x0101, 0x0105, 0x0012
+INPUT_KEYBOARD, KEYEVENTF_KEYUP = 1, 0x0002
 
 
 class KBDLLHOOKSTRUCT(ctypes.Structure):
@@ -60,15 +67,44 @@ class KBDLLHOOKSTRUCT(ctypes.Structure):
                 ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
 
 
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("ki", KEYBDINPUT), ("_pad", ctypes.c_byte * 32)]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUT_UNION)]
+
+
 LRESULT = ctypes.c_ssize_t
 HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
 user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
 user32.SetWindowsHookExW.restype = wintypes.HHOOK
+user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+user32.UnhookWindowsHookEx.restype = wintypes.BOOL
 user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
 user32.CallNextHookEx.restype = LRESULT
+user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostThreadMessageW.restype = wintypes.BOOL
+user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+user32.SendInput.restype = wintypes.UINT
 user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+
+def _send_keys(events: tuple[tuple[int, int], ...]):
+    """Send a sequence of (vk, flags) key events atomically via SendInput."""
+    arr = (INPUT * len(events))()
+    for i, (vk, flags) in enumerate(events):
+        arr[i].type = INPUT_KEYBOARD
+        arr[i].u.ki = KEYBDINPUT(vk, 0, flags, 0, 0)
+    user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
 
 
 class DoubleTap:
@@ -107,35 +143,48 @@ class Hotkeys(threading.Thread):
         self.on_toggle, self.on_escape, self.escape_active = on_toggle, on_escape, escape_active
         self.ready = threading.Event()
         self.ok = False
+        self._hook = None
+        self._thread_id = None
         self._tap = DoubleTap()
         self._esc_down = False
 
     def run(self):
+        self._thread_id = kernel32.GetCurrentThreadId()
         self._proc = HOOKPROC(self._on_key)         # keep a reference: Windows calls it later
         self._hook = user32.SetWindowsHookExW(13, self._proc, kernel32.GetModuleHandleW(None), 0)
         self.ok = bool(self._hook)
         self.ready.set()
         msg = wintypes.MSG()
-        while self.ok and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            pass
+        try:
+            while self.ok and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                pass
+        finally:
+            if self._hook:
+                user32.UnhookWindowsHookEx(self._hook)
+                self._hook = None
+
+    def stop(self):
+        if self._thread_id:
+            user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
 
     def _on_key(self, code, wparam, lparam):
         if code == 0:
-            vk = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT))[0].vkCode
+            info = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT))[0]
+            vk = info.vkCode
             up = wparam in (WM_KEYUP, WM_SYSKEYUP)
             if vk == VK_ESCAPE and (self._esc_down or self.escape_active()):
                 if not up and not self._esc_down:
                     self.on_escape()
                 self._esc_down = not up
                 return 1                            # the app underneath doesn't see this Esc
-            if vk != VK_MASK:
+            # AltGr layouts emit a synthetic LControl (scanCode 0x21D) right before RAlt; ignore it.
+            if vk != VK_MASK and not (vk == VK_LCONTROL and info.scanCode == 0x21D):
                 if vk == VK_RMENU and not up and self._tap.down_at is None:
                     # A lone Alt tap opens the menu bar in many apps; a dummy key prevents that.
-                    user32.keybd_event(VK_MASK, 0, 0, 0)
-                    user32.keybd_event(VK_MASK, 0, 2, 0)
+                    _send_keys(((VK_MASK, 0), (VK_MASK, KEYEVENTF_KEYUP)))
                 if self._tap.key(vk == VK_RMENU, up, time.monotonic()):
                     self.on_toggle()
-        return user32.CallNextHookEx(None, code, wparam, lparam)
+        return user32.CallNextHookEx(self._hook, code, wparam, lparam)
 
 
 # ------------------------------------------------------------------ clipboard
@@ -159,14 +208,18 @@ def read_clipboard() -> str | None:
         win32clipboard.CloseClipboard()
 
 
+_CF_EXCLUDE_MONITOR = win32clipboard.RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing")
+_CF_NO_HISTORY = win32clipboard.RegisterClipboardFormat("CanIncludeInClipboardHistory")
+
+
 def write_clipboard(text: str, private: bool = False):
     _open_clipboard()
     try:
         win32clipboard.EmptyClipboard()
         win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
         if private:                                 # keep it out of Win+V history
-            fmt = win32clipboard.RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing")
-            win32clipboard.SetClipboardData(fmt, b"\0")
+            win32clipboard.SetClipboardData(_CF_EXCLUDE_MONITOR, b"\x00\x00\x00\x00")
+            win32clipboard.SetClipboardData(_CF_NO_HISTORY, b"\x00\x00\x00\x00")
     finally:
         win32clipboard.CloseClipboard()
 
@@ -210,8 +263,7 @@ class Paster:
             while time.monotonic() < deadline and any(
                     user32.GetAsyncKeyState(k) & 0x8000 for k in (0x10, 0x11, 0x12, 0x5B, 0x5C)):
                 time.sleep(0.02)
-            for vk, flags in ((0x11, 0), (0x56, 0), (0x56, 2), (0x11, 2)):
-                user32.keybd_event(vk, 0, flags, 0)
+            _send_keys(((0x11, 0), (0x56, 0), (0x56, KEYEVENTF_KEYUP), (0x11, KEYEVENTF_KEYUP)))
             self._timer = threading.Timer(self.HOLD_S, self.wipe)
             self._timer.daemon = True
             self._timer.start()
@@ -273,24 +325,41 @@ def find_mics(refresh: bool) -> tuple[dict, str]:
 
 
 def open_mic(name: str, on_block):
-    """Start the named mic, or the Windows default if it's gone. Returns (stream, its name)."""
-    mics, default = find_mics(refresh=True)
-    name = name if name in mics else default
-    options = {}
-    if name:
-        options = {"device": mics[name], "extra_settings": sd.WasapiSettings(auto_convert=True)}
-    stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=BLOCK,
-                            callback=lambda data, *_: on_block(data[:, 0].copy()), **options)
-    try:
-        stream.start()
-    except Exception:
-        stream.close()
-        raise
-    return stream, name or "your microphone"
+    """Start the named mic, or the Windows default if it's gone. Returns (stream, its name).
+
+    Avoids tearing down PortAudio on every dictation; only refreshes device enumeration if the
+    requested mic isn't listed or opening the stream fails.
+    """
+    last_err = None
+    for refresh in (False, True):
+        mics, default = find_mics(refresh=refresh)
+        if name and name not in mics and not refresh:
+            continue
+        chosen = name if name in mics else default
+        options = {}
+        if chosen:
+            options = {"device": mics[chosen], "extra_settings": sd.WasapiSettings(auto_convert=True)}
+        try:
+            stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=BLOCK,
+                                    callback=lambda data, *_: on_block(data[:, 0].copy()), **options)
+            try:
+                stream.start()
+            except Exception:
+                stream.close()
+                raise
+            return stream, chosen or "your microphone"
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            if refresh:
+                raise
+    raise last_err
 
 
 def volume(block: np.ndarray) -> float:
     return float(np.sqrt(np.mean(block ** 2)))
+
+
+MISSED_MARKER = "[missed speech]"
 
 
 class Session:
@@ -299,14 +368,18 @@ class Session:
     def __init__(self, pool, settings, on_text=lambda text, pending: None):
         self.pool, self.settings, self.on_text = pool, settings, on_text
         self.cancelled = False
+        self._lock = threading.Lock()
         self.lines: list[str] = []
         self.missed: dict = {}                  # line number -> audio no provider could transcribe
         self.problem = ""
         self.saving = pool.speech_low()         # few requests left: only send long pieces
         self.edited, self.edited_lines = "", 0
+        self._edited_with_best = False
         self._block_q: queue.Queue = queue.Queue()
         self._segments: queue.Queue = queue.Queue()
         self._changed = threading.Event()
+        self._stop_event = threading.Event()
+        self._finishing = False
         self._done = False
         self._workers = [threading.Thread(target=t, daemon=True)
                          for t in (self._split_loop, self._speech_loop, self._edit_loop)]
@@ -318,10 +391,15 @@ class Session:
 
     def cancel(self):
         self.cancelled = True
+        self._finishing = True
+        self._stop_event.set()
         self._block_q.put(None)
         self._changed.set()
 
     def finish(self) -> tuple[str, bool]:
+        # Prevent _edit_loop from starting a wasted live edit on the final chunk.
+        self._finishing = True
+        self._stop_event.set()
         self._block_q.put(None)
         self._workers[0].join()
         self._workers[1].join()
@@ -332,75 +410,102 @@ class Session:
             if self.cancelled:
                 break
             try:
-                self.lines[i] = self.pool.transcribe(audio)
+                ctx = " ".join(x for x in self.lines[:i] if x and x != MISSED_MARKER)
+                self.lines[i] = self.pool.transcribe(audio, ctx)
                 del self.missed[i]
             except DictationError as e:
                 self.problem = str(e)
         self.lines = [x for x in self.lines if x]
-        if self.cancelled or not self.lines or len(self.missed) == len(self.lines):
+        valid = [x for x in self.lines if x != MISSED_MARKER]
+        if self.cancelled or not valid:
             return "", True
+        # Skip a redundant final LLM call if the live edit already processed all lines with the best model.
+        if not self.missed and self.edited_lines == len(self.lines) and self._edited_with_best:
+            return self.edited, True
         try:
             self._edit()                    # the live text came from a smaller model
         except DictationError as e:
             print("final clean-up failed:", e)
             if self.edited_lines < len(self.lines):
-                return " ".join(self.lines), False
+                return " ".join(valid), False
         return self.edited, True
 
     def _split_loop(self):
         """Cut the audio into segments at pauses."""
         block_s = BLOCK / SAMPLE_RATE
-        noise = self.settings["min_level"] / self.settings["noise_ratio"]
+        min_level = max(float(self.settings["min_level"]), 1e-5)
+        ratio = max(float(self.settings["noise_ratio"]), 1.2)
+        noise = min_level / ratio
         buf, speech_s, quiet_s = [], 0.0, 0.0
         while (block := self._block_q.get()) is not None:
             level = volume(block)
-            loud = level > max(self.settings["min_level"], noise * self.settings["noise_ratio"])
-            if not loud:
-                noise = 0.95 * noise + 0.05 * level
+            threshold = max(min_level, min(noise * ratio, min_level * 2.0))
+            loud = level > threshold
+            if not loud and (level < min_level or quiet_s >= 0.3):
+                # Adapt quickly downward when the room quiets, slowly upward to avoid runaway drift.
+                alpha = 0.02 if level > noise else 0.10
+                noise = min(min_level, (1.0 - alpha) * noise + alpha * level)
             buf.append(block)
             speech_s += block_s * loud
             quiet_s = 0.0 if loud else quiet_s + block_s
             if speech_s == 0:
                 buf = buf[-12:]                     # keep a little lead-in before the first word
+            elif speech_s < MIN_SPEECH_S and quiet_s >= LONG_PAUSE_S:
+                # Discard brief non-speech clicks/breaths instead of buffering 25s in saving mode.
+                buf, speech_s, quiet_s = buf[-12:], 0.0, 0.0
             elif len(buf) * block_s >= MAX_SEGMENT_S or not self.saving and (
                     quiet_s >= LONG_PAUSE_S or quiet_s >= SEGMENT_PAUSE_S and len(buf) * block_s >= SEGMENT_MIN_S):
-                self._send(buf, speech_s)
+                self._send(buf, speech_s, quiet_s)
                 buf, speech_s, quiet_s = [], 0.0, 0.0
-        self._send(buf, speech_s)
+        self._send(buf, speech_s, quiet_s)
         self._segments.put(None)
 
-    def _send(self, buf, speech_s):
-        if speech_s >= MIN_SPEECH_S:
-            self._segments.put(np.concatenate(buf))
+    def _send(self, buf, speech_s, quiet_s=0.0):
+        if speech_s >= MIN_SPEECH_S and buf:
+            # Trim excess trailing silence (keep ~0.3s) to reduce Whisper hallucinations and upload size.
+            block_s = BLOCK / SAMPLE_RATE
+            excess = int(max(0.0, quiet_s - 0.3) / block_s)
+            trimmed = buf[:-excess] if 0 < excess < len(buf) else buf
+            if trimmed:
+                self._segments.put(np.concatenate(trimmed))
 
     def _speech_loop(self):
         while (audio := self._segments.get()) is not None:
             if self.cancelled:
                 continue
+            with self._lock:
+                ctx = " ".join(x for x in self.lines if x != MISSED_MARKER)
             try:
-                text = self.pool.transcribe(audio, " ".join(self.lines))
+                text = self.pool.transcribe(audio, ctx)
             except DictationError as e:
                 print("speech failed, trying local Whisper:", e)
                 try:
                     text = transcribe_offline(audio)
                 except Exception as e2:  # noqa: BLE001
                     print("local Whisper failed:", e2)
-                    text, self.problem = "[missed speech]", str(e)
-                    self.missed[len(self.lines)] = audio
+                    text, self.problem = MISSED_MARKER, str(e)
+                    with self._lock:
+                        self.missed[len(self.lines)] = audio
             if text:
-                self.lines.append(text)
+                with self._lock:
+                    self.lines.append(text)
                 self._show()
                 self._changed.set()
 
     def _edit_loop(self):
         """Live clean-up. Always works from everything said, so later commands can fix early text."""
         last = 0.0
-        while not self._done and not self.cancelled:
+        while not self._done and not self._finishing and not self.cancelled:
             self._changed.wait()
             self._changed.clear()
-            while not self._done and not self.cancelled and time.monotonic() - last < LIVE_EDIT_GAP_S:
-                time.sleep(0.05)
-            if self._done or self.cancelled or self.edited_lines == len(self.lines):
+            if self._done or self._finishing or self.cancelled:
+                break
+            remaining = LIVE_EDIT_GAP_S - (time.monotonic() - last)
+            if remaining > 0 and self._stop_event.wait(remaining):
+                break
+            with self._lock:
+                unchanged = self.edited_lines == len(self.lines)
+            if self._done or self._finishing or self.cancelled or unchanged:
                 continue
             last = time.monotonic()
             try:
@@ -409,18 +514,32 @@ class Session:
                 print("live clean-up skipped:", e)      # finish() tries again
 
     def _edit(self, live=False):
-        n = len(self.lines)
-        raw = "\n".join(self.lines[:n])
+        with self._lock:
+            n = len(self.lines)
+            snapshot = list(self.lines[:n])
+            prev_edited = self.edited
+        valid = [x for x in snapshot if x != MISSED_MARKER]
+        if not valid:
+            return
+        raw = "\n".join(valid)
+        used_best = (not live) or self.pool.live_is_best()
         text = self.pool.edit(raw, live)
-        if live and voice.lost_much(self.edited, text):     # the small model may be wrong; ask the best one
+        if live and not used_best and voice.lost_much(prev_edited, text):
+            # the small model may be wrong; ask the best one
             text = self.pool.edit(raw)
-        self.edited = text
-        self.edited_lines = n
+            used_best = True
+        with self._lock:
+            self.edited = text
+            self.edited_lines = n
+            self._edited_with_best = used_best
         self._show()
 
     def _show(self):
         if not self.cancelled:
-            self.on_text(self.edited, " ".join(self.lines[self.edited_lines:]))
+            with self._lock:
+                edited = self.edited
+                pending = " ".join(self.lines[self.edited_lines:])
+            self.on_text(edited, pending)
 
 
 # ------------------------------------------------------------------ windows
@@ -458,7 +577,7 @@ class VoiceLine(tk.Canvas):
         self.draw(0.0, 1.0)
 
     def draw(self, level, speech_level):
-        loud = min(1.0, max(0.0, level / speech_level - 0.6) / 8) ** 0.6
+        loud = min(1.0, max(0.0, level / max(speech_level, 1e-6) - 0.6) / 8) ** 0.6
         self.swing += (loud - self.swing) * (0.3 if loud > self.swing else 0.1)         # quick up, slow down
         phase = 0.6 * time.monotonic()
         for line, color, shift in self.lines:
@@ -501,6 +620,8 @@ class Overlay(tk.Toplevel):
     def show(self, top=False):
         x, y = (self.winfo_screenwidth() - self.W) // 2, 40 if top else self.winfo_screenheight() - self.H - 90
         self.geometry(f"{self.W}x{self.H}+{x}+{y}")
+        self.attributes("-topmost", True)
+        self.lift()
 
     def hide(self):
         self.geometry(f"{self.W}x{self.H}+-9000+-9000")     # moving it avoids focus changes
@@ -975,9 +1096,16 @@ class VoiceSetup(tk.Toplevel):
         self.after(33, self.tick)
 
     def stop_mic(self):
-        if self.stream:
-            self.stream.close()
-            self.stream = None
+        stream, self.stream = self.stream, None
+        if stream:
+            try:
+                stream.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def finish(self):
         self.stop_mic()
@@ -1237,12 +1365,14 @@ class DictationStation(tk.Tk):
     def connect(self, client, color=AMBER, note="Checking\u2026"):
         """Use this provider. Without a known result, its key is tested in the background."""
         self.pool.clients[client.provider.id] = client
+        self.pool.clear_rest(client.provider.id)
         self.set_status(client.provider, color, note)
         if color == AMBER:
             threading.Thread(target=self._check_key, args=(client,), daemon=True).start()
 
     def disconnect(self, provider):
         self.pool.clients.pop(provider.id, None)
+        self.pool.clear_rest(provider.id)
         self.status.pop(provider.id, None)
         self.show_status()
 
@@ -1329,13 +1459,18 @@ class DictationStation(tk.Tk):
         self.fix.config(state=tk.NORMAL)
 
     def _pump(self):
-        while True:
-            try:
-                job = self.ui.get_nowait()
-            except queue.Empty:
-                break
-            job()
-        self.after(20, self._pump)
+        try:
+            while True:
+                try:
+                    job = self.ui.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    job()
+                except Exception:  # noqa: BLE001
+                    traceback.print_exc()
+        finally:
+            self.after(20, self._pump)
 
     def toggle(self):
         if self.phase == "idle":
@@ -1392,9 +1527,16 @@ class DictationStation(tk.Tk):
             self.after(33, lambda: self._animate(session, sound))
 
     def _stop_mic(self):
-        if self.stream:
-            self.stream.close()
-            self.stream = None
+        stream, self.stream = self.stream, None
+        if stream:
+            try:
+                stream.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def finish(self):
         self.phase = "finishing"
@@ -1497,6 +1639,7 @@ class DictationStation(tk.Tk):
 
     def close(self):
         self._stop_mic()
+        self.keys.stop()
         paster.wipe()
         self.destroy()
 

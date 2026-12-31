@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 import wave
 from dataclasses import dataclass, field
@@ -91,6 +92,7 @@ Text: The director yelled "cut that". Then we all went home."""
 
 # Shows Whisper the command phrases, so it spells them rather than guessing at names.
 STT_HINT = "Cut that. Scratch that. Add a comma here, new line, new paragraph."
+_STT_HINT_BARE = re.sub(r"[^\w ]", "", STT_HINT).lower().strip()
 
 # "cut that, cut that" in one breath is emphasis, not two cuts.
 REPEATED_CUT = re.compile(r"\b((?:cut|scratch|delete) that)(?:[\s,.!]+(?:cut|scratch|delete) that\b)+", re.I)
@@ -173,9 +175,32 @@ def to_wav(audio: np.ndarray) -> bytes:
 
 
 def clean_segment(text: str) -> str:
+    raw_bare = re.sub(r"[^\w ]", "", text).lower().strip()
+    if raw_bare == _STT_HINT_BARE:
+        return ""
     text = REPEATED_CUT.sub(r"\1", text.strip())
     bare = re.sub(r"[^\w ]", "", text).lower().strip()
-    return "" if bare in PHANTOMS or text == STT_HINT else text
+    return "" if bare in PHANTOMS or bare == _STT_HINT_BARE else text
+
+
+_RESET_PART = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h|d)", re.I)
+_RESET_UNIT = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+
+
+def _parse_reset(value: str | None, default: float = 120.0) -> float:
+    """Parse rate-limit reset durations like '1m2.5s', '45s', '300ms', or plain seconds."""
+    if not value:
+        return default
+    value = value.strip()
+    try:
+        return min(max(float(value), 1.0), 86400.0)
+    except ValueError:
+        pass
+    parts = _RESET_PART.findall(value)
+    if not parts:
+        return default
+    total = sum(float(n) * _RESET_UNIT[u.lower()] for n, u in parts)
+    return min(max(total, 1.0), 86400.0)
 
 
 PRACTICE_PROMPT = """Write a short, natural text for someone to read out loud, so a dictation tool can learn how \
@@ -192,30 +217,74 @@ class Client:
 
     def __init__(self, provider: Provider, key: str):
         self.provider = provider
-        self._session = requests.Session()
-        self._session.headers["Authorization"] = f"Bearer {key}"
-        self.speech_left: dict = {}     # model -> requests left, for providers that tell
+        self._key = key
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self.speech_left: dict[str, tuple[int, float]] = {}  # model -> (requests left, expires_at)
+
+    def _session(self) -> requests.Session:
+        s = getattr(self._local, "session", None)
+        if s is None:
+            s = requests.Session()
+            s.headers["Authorization"] = f"Bearer {self._key}"
+            self._local.session = s
+        return s
+
+    def _reset_session(self):
+        s = getattr(self._local, "session", None)
+        if s is not None:
+            try:
+                s.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._local.session = None
+
+    def remaining_speech(self, model: str) -> int | None:
+        with self._lock:
+            entry = self.speech_left.get(model)
+            if entry is None:
+                return None
+            left, expires_at = entry
+            if time.monotonic() >= expires_at:
+                del self.speech_left[model]
+                return None
+            return left
 
     def _request(self, method: str, path: str, timeout: float, **kw) -> dict:
         name = self.provider.name
-        try:
-            r = self._session.request(method, self.provider.base + path, timeout=(5, timeout), **kw)
-        except requests.RequestException as e:
-            raise DictationError(f"Can't reach {name}.") from e
+        r = None
+        for attempt in range(2):
+            try:
+                r = self._session().request(method, self.provider.base + path, timeout=(5, timeout), **kw)
+                break
+            except requests.ConnectionError as e:
+                # Stale keep-alive sockets are common after idle periods; reset and retry once.
+                self._reset_session()
+                if attempt == 1:
+                    print(f"{name} connection error ({path}): {type(e).__name__}")
+                    raise DictationError(f"Can't reach {name}.") from e
+            except requests.RequestException as e:
+                print(f"{name} request error ({path}): {type(e).__name__}")
+                raise DictationError(f"Can't reach {name}.") from e
         # Gemini answers 400 to a bad key; the key check sends nothing else that could be wrong.
         if path == "/audio/transcriptions" and (left := r.headers.get("x-ratelimit-remaining-requests", "")).isdigit():
-            self.speech_left[kw["data"]["model"]] = int(left)
+            reset_s = _parse_reset(r.headers.get("x-ratelimit-reset-requests"), default=120.0)
+            with self._lock:
+                self.speech_left[kw["data"]["model"]] = (int(left), time.monotonic() + reset_s)
         if r.status_code in (401, 403) or (method == "GET" and r.status_code == 400):
             raise KeyRejected(f"{name} rejected this key.")
         if r.status_code == 402:
             raise DictationError(f"Your {name} account is out of credit.")
         if r.status_code == 429:
-            try:
-                wait = float(r.headers.get("retry-after", 60))
-            except ValueError:
-                wait = 60
+            wait = _parse_reset(r.headers.get("retry-after"), default=60.0)
+            if path == "/audio/transcriptions" and "data" in kw and "model" in kw["data"]:
+                with self._lock:
+                    self.speech_left[kw["data"]["model"]] = (0, time.monotonic() + wait)
+            print(f"{name} 429 rate limit ({path}), retry-after={wait:.1f}s")
             raise LimitReached(f"{name}'s usage limit was reached.", wait)
         if not r.ok:
+            detail = (r.text or "")[:200].replace("\n", " ")
+            print(f"{name} HTTP {r.status_code} ({path}): {detail}")
             raise DictationError(f"{name} returned error {r.status_code}.")
         try:
             return r.json()
@@ -246,7 +315,7 @@ class Client:
             return clean_segment(self._chat({"model": model, "messages": [{"role": "user", "content": [
                 {"type": "text", "text": f"{TRANSCRIBE_PROMPT} {names}".strip()},
                 {"type": "input_audio", "input_audio": {
-                    "data": base64.b64encode(wav).decode(), "format": "wav"}}]}]}, 20))
+                    "data": base64.b64encode(wav).decode(), "format": "wav"}}]}]}, 30))
         # The tail of what was said so far helps with names and sentences split by a pause.
         hint = " ".join(re.sub(r"[<>]", "", f"{names} {STT_HINT} {context[-300:]}").split())
         data = {"model": model, "prompt": hint}
@@ -256,7 +325,7 @@ class Client:
                 data["keywords[]"] = list(words)
         else:
             data |= {"language": "en", "temperature": "0"}
-        res = self._request("POST", "/audio/transcriptions", 20, data=data,
+        res = self._request("POST", "/audio/transcriptions", 30, data=data,
                             files={"file": ("speech.wav", wav, "audio/wav")})
         return clean_segment(res.get("text") or "")
 
@@ -264,9 +333,9 @@ class Client:
         lists = "\n".join(f"{g}: {'; '.join(words)}" for g, words in picked.items() if words)
         return self._chat({"model": model, "temperature": 0.7, "max_completion_tokens": 1500, "messages": [
             {"role": "system", "content": PRACTICE_PROMPT}, {"role": "user", "content": lists}],
-            **self.provider.extra}, 15)
+            **self.provider.extra}, 20)
 
-    def edit(self, raw: str, model: str, words=(), examples=(), phrases=()) -> str:
+    def edit(self, raw: str, model: str, words=(), examples=(), phrases=(), timeout: float = 25) -> str:
         prompt = EDIT_PROMPT
         if phrases:
             prompt += ("\n\nThese phrases are shortcuts, not commands. Where they stay in the text, keep them "
@@ -286,49 +355,75 @@ class Client:
         return self._chat({
             "model": model, "temperature": 0, "max_completion_tokens": 1024 + len(raw),
             "messages": turns,
-            **self.provider.extra}, 12)
+            **self.provider.extra}, timeout)
 
 
 class Pool:
     """All connected providers. If one fails, the next takes over."""
     LOW = 40                    # speech requests; below this, use fewer of them
     REST_S = 60                 # leave a failing model alone for this long
+    KEY_REST_S = 300            # leave a rejected key alone longer
 
     def __init__(self, clients=()):
         self.words = ()                 # names and terms to spell right
         self.spellings = ()             # the same, with how they tend to be misheard
         self.replacements = ()          # (spoken phrase, text) pairs, filled in here and never sent
         self.examples = ()              # (speech, wanted text) pairs from the user's corrections
+        self._lock = threading.RLock()
         self.clients = {c.provider.id: c for c in clients}
-        self._resting: dict = {}
+        self._resting: dict[tuple, float] = {}
+
+    def clear_rest(self, provider_id: str | None = None):
+        """Clear cooldowns for one provider (on reconnect/remove) or all providers."""
+        with self._lock:
+            if provider_id is None:
+                self._resting.clear()
+            else:
+                self._resting = {k: v for k, v in self._resting.items() if k[0] != provider_id}
 
     def _in_order(self):
-        clients = dict(self.clients)
+        with self._lock:
+            clients = dict(self.clients)
         return [clients[p.id] for p in PROVIDERS if p.id in clients]
 
     def _first(self, jobs):
         """Run jobs of (name, function) until one works. Ones that failed lately go last."""
         now, error = time.monotonic(), DictationError("No provider is set up for this.")
-        for name, run in sorted(jobs, key=lambda job: self._resting.get(job[0], 0) > now):
+        with self._lock:
+            # Prune expired cooldowns so _resting never grows unboundedly.
+            self._resting = {k: v for k, v in self._resting.items() if v > now}
+            ordered = sorted(jobs, key=lambda job: max(0.0, self._resting.get(job[0], 0.0) - now))
+        for name, run in ordered:
             try:
-                return run()
+                result = run()
+                with self._lock:
+                    self._resting.pop(name, None)
+                return result
             except DictationError as e:
-                self._resting[name] = time.monotonic() + max(self.REST_S, getattr(e, "wait", 0))
+                rest = self.KEY_REST_S if isinstance(e, KeyRejected) else max(self.REST_S, getattr(e, "wait", 0))
+                with self._lock:
+                    self._resting[name] = time.monotonic() + rest
                 error = e
         raise error
 
     def transcribe(self, audio: np.ndarray, context: str = "") -> str:
-        return self._first([((c, "speech", m), lambda c=c, m=m: c.transcribe(audio, m, context, self.words))
+        return self._first([((c.provider.id, "speech", m),
+                             lambda c=c, m=m: c.transcribe(audio, m, context, self.words))
                             for c in self._in_order() for m in c.provider.speech_models])
 
     def speech_low(self) -> bool:
         """Whether speech requests are nearly used up. Providers that don't tell count as fine."""
-        left = [c.speech_left.get(m) for c in self._in_order() for m in c.provider.speech_models]
+        left = [c.remaining_speech(m) for c in self._in_order() for m in c.provider.speech_models]
         return bool(left) and None not in left and sum(left) < self.LOW
+
+    def live_is_best(self) -> bool:
+        """True if every connected provider uses the same model for live and final edits."""
+        clients = self._in_order()
+        return bool(clients) and all(len(c.provider.edit_models) == 1 for c in clients)
 
     def practice(self, picked: dict) -> str:
         """A short text to read out loud that uses all of these words."""
-        return self._first([((c, m), lambda c=c, m=m: c.practice(picked, m))
+        return self._first([((c.provider.id, "edit", m), lambda c=c, m=m: c.practice(picked, m))
                             for c in self._in_order() for m in reversed(c.provider.edit_models)])
 
     def edit(self, raw: str, live: bool = False) -> str:
@@ -338,8 +433,10 @@ class Pool:
         and leave the best one for the final text.
         """
         jobs, phrases = [], voice.spoken(self.replacements, raw)
+        timeout = 12 if live else 25
         for c in self._in_order():
             models = c.provider.edit_models
-            jobs += [((c, m), lambda c=c, m=m: c.edit(
-                raw, m, self.spellings, self.examples, phrases)) for m in (models[-1:] if live else models)]
+            jobs += [((c.provider.id, "edit", m), lambda c=c, m=m: c.edit(
+                raw, m, self.spellings, self.examples, phrases, timeout=timeout))
+                for m in (models[-1:] if live else models)]
         return voice.expand(self.replacements, self._first(jobs))
